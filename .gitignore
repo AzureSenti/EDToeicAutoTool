@@ -9,4 +9,3 @@ logs/
 !.env.example
 .idea
 backups/
-tests/

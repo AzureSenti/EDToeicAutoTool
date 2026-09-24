@@ -16,6 +16,7 @@ def content_key(snapshot):
         "questionText": site.get("questionText"), "dropdowns": site.get("dropdowns"),
         "dropZones": site.get("dropZones"), "inputs": site.get("inputs"),
         "score": site.get("testScore"), "reminder": site.get("reminder"),
+        "transcript": site.get("transcript"),
         "unitTestPage": re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "<clock>",
                                json.dumps(site.get("unitTestPage"), sort_keys=True)),
         # A running clock is not a question/content transition.
@@ -57,10 +58,18 @@ async def settled_snapshot(page, settings, *, timeout=8, previous_snapshot=None)
 def observation(snapshot):
     """Do not pass full page text or account data to custom tool results."""
     site = snapshot.get("site", {})
-    return json.dumps({k: site.get(k) for k in (
+    result = {k: site.get(k) for k in (
         "unit", "lesson", "step", "question", "questionText", "dropdowns",
-        "dropZones", "bankTiles", "inputs", "lessons", "unitTest", "unitTestPage", "testScore", "reminder",
-    )}, ensure_ascii=False)
+        "dropZones", "bankTiles", "inputs", "lessons", "unitTest", "unitTestPage", "testScore", "reminder", "transcript",
+    )}
+    is_test = bool(site.get('unitTestPage')) or 'test' in site.get('step', '').casefold()
+    result['interactionPolicy'] = (
+        'TEST: Select an answer, verify selection, then Next. After the last question Submit and wait for results. '
+        'No CHECK or transcript is expected here. For unavailable Listening use a guess only when the run authorizes it. '
+        'Do not leave/restart the test because an answer is uncertain.' if is_test else
+        'LESSON: For media, open the available Transcript/Text/Script control, read it fully and retain facts before Next. '
+        'Playback alone does not provide source comprehension. In Practice answer, CHECK when available, then Next.')
+    return json.dumps(result, ensure_ascii=False)
 
 
 async def visible_elements(page, selector):

@@ -174,6 +174,8 @@ function(mode, options, secrets) {
     const unitTestRow = courseMenu?.querySelector('.learning__dropDownList_unitTest');
     const unitTestText = unitTestRow ? label(unitTestRow) : '';
     const unitTest = !unitTestRow ? {status: 'unknown'} :
+        [...unitTestRow.querySelectorAll('a,button')].filter(visible).some(el => /^view results$/i.test(label(el)))
+            ? {status: 'completed', text: unitTestText} :
         /\bstart\b/i.test(unitTestText) ? {status: 'not_started', text: unitTestText} :
         {status: progressStatus(unitTestRow), text: unitTestText};
     const right = siteHost && first('#rightDiv');
@@ -227,6 +229,11 @@ function(mode, options, secrets) {
         question: questionNumber, questionText: right ? right.innerText.trim() : '',
         dropdowns, dropZones, bankTiles, inputs, reminder: reminderText,
         testScore: resultText, unitTestPage,
+        transcript: {
+            available: siteHost && !!first('#seeAll'),
+            open: siteHost && !!first('#textContainer'),
+            text: siteHost ? uiText('#textContainer') : '',
+        },
         // A result is a lesson test result, not a unit completion signal.
         notificationDismiss: notification ? '.notificationsCenter_hideSlide[title="Hide message"]' : '',
         loading: !!first('#mediaLoadPanel'),

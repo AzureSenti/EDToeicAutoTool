@@ -43,7 +43,7 @@ These observations informed the code changes. They are not a claim that the revi
 | Dropdowns | `answer_dropdown` opens the observed blank, returns its visible choices, scopes selection to that blank, and confirms the selected value |
 | Drag/drop | Resolve exact bank text and an observed target ID without extra element-selection LLM calls; confirm target text after the physical drag |
 | Completion | Recognize completed non-speaking lessons separately from a lesson test score; retain the configured Unit Test requirement |
-| Prompt | Load the reusable English rules, allow optional Check Answer, and explicitly handle Intro, media-only Practice, Reminder and Test flows |
+| Prompt | Load the reusable English rules, distinguish Practice's Check from Test's Next/Submit, and handle Intro, media-only Practice and Reminder flows |
 
 ## Tools and files
 
@@ -61,6 +61,7 @@ Example custom calls, using identifiers and choices actually returned by the cur
 
 ```text
 inspect_toeic(reason="Read the current question and selected answers")
+read_transcript(reason="Read and retain this lesson's source before answering")
 lock_current_unit(unit_title="<observed current unit>")
 answer_dropdown(blank_id="<observed blank ID>")
 answer_dropdown(blank_id="<same blank ID>", option_text="<visible option>")
@@ -102,7 +103,7 @@ Known boundaries:
 
 The real site was used to observe login, notification dismissal, unit/lesson navigation, Intro screens, dropdown answering, Check feedback, missing-work reminders, physical dragging, quiz submission and a result screen. No eye/See Answer control was used.
 
-The popup transition fix has 52 passing Python tests and 16 passing offline Chromium DOM fixtures. These cover delayed/background popups, wrong-unit rejection, uncertain clicks, same-tab redirects, a closed popup, bounded hung DOM calls, and timer-insensitive stability. The installed browser-use 0.13.10 API signatures are checked from its source. A full Python agent run remains a separate live acceptance test.
+The popup/transcript/Test fixes have 60 passing Python tests and 19 passing offline Chromium DOM fixtures. These cover delayed/background popups, wrong-unit rejection, uncertain clicks, same-tab redirects, a closed popup, bounded hung DOM calls, timer-insensitive stability, transcript opening/caching, unanswered test groups, and premature test exits. The installed browser-use 0.13.10 API signatures are checked from its source. A full Python agent run remains a separate live acceptance test.
 
 ## Separate Unit Test tabs
 
@@ -117,3 +118,11 @@ Look for `[TABS] Unit Test launch armed`, the waiting diagnostics (target IDs, o
 Run validation with `uv run python -m unittest discover -s tests -v`. Run the agent with `uv run python agent.py` after stopping any other controller of the same browser/profile. No dependency versions changed for this fix.
 
 If you explicitly want guesses when Listening has neither accessible audio nor a transcript, run `uv run python agent.py --guess-unavailable-listening`. The flag is off by default and applies only to unavailable Listening, not Reading. The agent must describe those answers as guesses.
+
+## Listening source and Test flow
+
+The observed Unit 5 Listening paper icon is `#seeAll` (See Text), not `#SeeAnswer`. Its empty accessible name made the old generic guard reject it. `read_transcript(reason=...)` opens that exact control, reads the rendered `#textContainer`, and keeps the source under the current unit/lesson identity. It does not read hidden answers. Later observations for that lesson, including its Test, reattach the source so playback is not mistaken for comprehension. A Practice Next action is blocked while a recognized available source has not been read through the tool.
+
+An active lesson Test or Unit Test uses answer → observe → Next, ending with Submit. It does not require Check or searching for a transcript. Leaving an active test through the lesson/step menu, its identified exit controls, or switching away is blocked; a genuine unrecoverable issue can still be reported with a failed `done` result. Unit Test Next/Submit also rejects unanswered visible radio groups. The source cache is local to one run; restarting reobserves the site.
+
+Unit Test completion is recognized from its visible View Results link in the locked lesson menu, without opening the answer-review page. A lesson Test score alone remains insufficient for unit completion.

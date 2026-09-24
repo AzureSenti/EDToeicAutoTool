@@ -24,8 +24,13 @@ Start from the live authenticated page; do not restart completed lessons.
    Read the surrounding sentence/category to map targets. Call drag_and_drop
    with source_description equal to the exact bank text and target_description
    equal to the target ID. Reobserve after each drop; bank positions change.
-7. For listening/video, start the media and seek UI transcripts. Play each
-   video at least once. A media-only Practice item can require Play for progress,
+7. In Explore/Practice listening/video, call read_transcript(reason=...) to open
+   See Text and retain the complete rendered source. Otherwise use available Transcript, Text,
+   Script, Captions or Subtitles control and READ the complete visible text.
+   Scroll the text pane if necessary. Retain names, times, numbers, reasons,
+   requests and decisions in memory before moving on. Playing video alone is
+   not enough, and a blank question area is not a reason to skip the source.
+   Play each video at least once. A media-only Practice item can require Play for progress,
    even if the same media was played in Explore. Do not claim to hear audio
    without an audio input capability or invent inaccessible source content.
 8. A question picker can leave its overlay open after choosing a number. Close
@@ -37,6 +42,11 @@ Start from the live authenticated page; do not restart completed lessons.
    the reminder; it does not complete the missing work.
 10. Test has its own Start Test action. Answer every question, then Submit.
     Wait for the result. Do not apply Practice's Check workflow inside Test.
+    Test normally provides neither CHECK nor Transcript. Do not search for
+    missing controls, leave the test, revisit Explore, or open menus repeatedly
+    because an answer is uncertain. Use retained lesson facts where applicable.
+    If this run explicitly authorizes guesses for inaccessible Listening, make
+    one choice, verify it, and use Next. Solve Reading from its visible text.
     A lesson test score (even 100%) does not complete unfinished Practice.
     The separate Unit Test opens a popup, possibly through System Check on a
     different domain. Python waits for its visible Unit Test heading to match
@@ -74,7 +84,7 @@ TOEIC_SYSTEM_RULES = RULES_PATH.read_text(encoding="utf-8-sig") + """
 
 - Authentication is managed by login_to_toeic; credentials must never enter
   ordinary input actions, prompts, or browser recovery scripts.
-- Use inspect_toeic(reason=...), lock_current_unit, answer_dropdown, and drag_and_drop as
+- Use inspect_toeic(reason=...), read_transcript(reason=...), lock_current_unit, answer_dropdown, and drag_and_drop as
   described by their tool schemas. Generic UI actions remain available for
   observed radio/checkbox controls, navigation, Play and transcript controls.
 - No arbitrary JavaScript, hidden answer extraction, storage access, or guessed

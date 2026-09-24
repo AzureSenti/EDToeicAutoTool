@@ -55,6 +55,7 @@ Confirm these patterns on the live interface; lessons may differ.
 - An introductory media activity inside Practice can remain unfinished after merely visiting it, even when its media was played in Explore. Start the media in the current activity when required for progress.
 - Custom dropdown options should be selected within the active blank. The same word may occur in both the source material and a menu, so a page-wide text match can select the wrong element.
 - The observed toolbar distinguishes `#SeeAnswer` (forbidden) and `#CheckAnswer` (allowed). Reinspect the current UI before relying on these identifiers.
+- On the observed Listening lesson, the paper icon beside the media is `#seeAll` with tooltip See Text. It opens the rendered transcript in `#textContainer`; selected state changes its tooltip to Hide Text. It is separate from `#SeeAnswer`. The Python `read_transcript(reason=...)` tool opens it once, returns its text and retains that source for questions and the Test in the same lesson.
 - A lesson's Test can show 100% while its Practice remains incomplete. After a result, the lesson menu provides the appropriate way to inspect remaining work; Next can open a different lesson.
 - Numbered Practice navigation exposes completion separately from the displayed answers: `.learning__tasksNav_task--done` corresponds to the `Completed task` tooltip. In the observed dropdown exercises, choosing every required option through the UI marked the task complete without Check Answer. This does not establish that every answer is correct or that every activity type behaves the same way.
 - Lesson and step progress can lag behind task completion after moving to the next step. Reobserve the menu after it updates before treating an old In Progress label as a failed save. If indicators still disagree, leave through the site's Home control and inspect the lesson card after navigation completes; do not reload or rewrite accepted answers reflexively.
@@ -84,6 +85,8 @@ Read instructions and introductory material. Process media using the rules above
 ### Test
 
 Start the test, answer all accessible questions, and confirm entered states. Inspect the submission screen for unanswered items. Submit when within scope, wait for the result, and report only the displayed outcome. A submitted test and a perfect score are different outcomes.
+
+Tests normally have no Check Answer or transcript controls. Use source facts retained from Explore/Practice, select an answer, confirm it, then Next; Submit after the last question. Do not leave the Test to hunt for nonexistent controls or repeatedly reopen the same lesson. If the run explicitly authorizes guessing unavailable Listening, choose an option and continue while recording that it was a guess. Reading still requires reasoning from its visible material.
 
 ### Finish the assigned scope
 

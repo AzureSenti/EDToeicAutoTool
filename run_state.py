@@ -38,6 +38,18 @@ def forbidden_control(label):
     return None
 
 
+def test_in_progress(snapshot):
+    site = snapshot.get('site', {})
+    popup = site.get('unitTestPage') or {}
+    return bool(popup.get('question') or (site.get('learning') and 'test' in site.get('step', '').casefold()
+                                        and site.get('question') and not site.get('testScore')))
+
+
+def source_key(snapshot):
+    site = snapshot.get('site', {})
+    return normalized(site.get('unit', '')) + '|' + normalized(site.get('lesson', ''))
+
+
 @dataclass
 class RunState:
     unit: str | None = None
@@ -46,6 +58,7 @@ class RunState:
     steps: int = 0
     evidence: str = ""
     include_unit_test: bool = True
+    source_text: dict[str, str] = field(default_factory=dict, repr=False)
     _last: tuple | None = field(default=None, repr=False)
     _repeats: int = field(default=0, repr=False)
     _fingerprint: str | None = field(default=None, repr=False)
@@ -126,6 +139,20 @@ class RunState:
                 return "Authentication is required. Only the deterministic login tool may interact with this page"
         if name == "done" and params.get("success", True):
             return "Unit completion has not been verified. Continue the current unit or report a blocked result"
+        site = snapshot.get('site', {})
+        if test_in_progress(snapshot):
+            if name in {'switch', 'return_to_lesson'} or (name == 'click' and
+                    re.search(r'^(?:x|home|(?:close|exit|quit)\s+(?:test|quiz))(?:\s+unit\s+\d+)?$|^Lesson\s+\d+', label, re.I)):
+                return "A Test is in progress. Answer and use Next/Submit; do not leave or restart it because an answer is uncertain"
+            if name == 'click' and re.search(r'\b(check|transcript|see text)\b', label, re.I):
+                return "Test uses answer, Next, Submit. CHECK and transcript are not required"
+            popup = site.get('unitTestPage') or {}
+            if name == 'click' and re.search(r'\b(next|submit)\b', label, re.I) and popup.get('answers'):
+                if any(not any(choice.get('checked') for choice in panel.get('selected', [])) for panel in popup['answers']):
+                    return "Select one response for every visible test question before Next/Submit. Use a guess only if authorized"
+        elif name == 'click' and re.search(r'\b(next|start test)\b', label, re.I):
+            if site.get('transcript', {}).get('available') and source_key(snapshot) not in self.source_text:
+                return "Read the available lesson transcript with read_transcript before advancing; playback alone is insufficient"
         if name in {"click", "input", "select_dropdown", "drag_and_drop", "answer_dropdown"}:
             problem = forbidden_control(label)
             if problem:

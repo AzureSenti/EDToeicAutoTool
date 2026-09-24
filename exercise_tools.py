@@ -5,7 +5,7 @@ import json
 import re
 
 from authentication import inspect_page
-from run_state import forbidden_control, same_unit
+from run_state import forbidden_control, same_unit, source_key, test_in_progress
 from ui_state import id_selector, observation, settled_snapshot, visible_elements
 
 
@@ -22,6 +22,8 @@ def control_description(node):
                 collect_metadata(child, depth + 1)
     collect_metadata(node)
     metadata = " ".join(metadata_parts)
+    if attrs.get('id') == 'seeAll':
+        semantic = 'See Text (lesson transcript)'
     # Home cards display a bare number beside a title. Their observed title ID
     # carries the unit number even when innerText contains no word "Unit".
     card_numbers = set(re.findall(r"home__detailsTitle-(\d+)\b", metadata))
@@ -93,6 +95,13 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
     def terminal():
         return ActionResult(is_done=True, success=state.status == "completed", extracted_content=state.reason)
 
+    def describe(snapshot):
+        result = observation(snapshot)
+        source = state.source_text.get(source_key(snapshot))
+        if source:
+            result += '\nPreviously read source for this lesson:\n' + source
+        return result
+
     class GuardedTools(Tools):
         async def act(self, action, browser_session, **kwargs):
             values = [(name, params) for name, params in action.model_dump(exclude_unset=True).items() if params is not None]
@@ -104,7 +113,7 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                     # The previous click may have succeeded despite a tool timeout.
                     updated = await tab_flow.observe(browser_session)
                     state.observe(updated)
-                    return ActionResult(extracted_content="Unit Test tab recovered. Inspect it before the next action.\n" + observation(updated))
+                    return ActionResult(extracted_content="Unit Test tab recovered. Inspect it before the next action.\n" + describe(updated))
                 page = await browser_session.get_current_page()
                 if page is None:
                     return ActionResult(error="No focused page; inspect the existing browser tabs")
@@ -124,6 +133,9 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                 if state.track_action(name, params, snapshot, label or metadata):
                     return terminal()
                 blocked = forbidden_control(metadata) or state.admit(name, params, snapshot, label, control_type)
+                if not blocked and test_in_progress(snapshot) and name == 'click' and re.search(
+                        r'learning__dropDown(?:Li|ListTitleW|List_item)|sitemenu__', metadata):
+                    blocked = 'Finish the active Test using Next/Submit; do not exit through the lesson/step menu'
                 if blocked:
                     logger.info("[GUARD] action=%s blocked: %s", name, blocked)
                     return ActionResult(error=blocked)
@@ -156,7 +168,7 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                         if state.status != "running":
                             return terminal()
                         result.extracted_content = ((result.extracted_content or "") +
-                            "\nRendered TOEIC state after action:\n" + observation(updated))
+                            "\nRendered TOEIC state after action:\n" + describe(updated))
                     except Exception as exc:
                         logger.info("[UI] action dispatched; observation not settled (%s)", type(exc).__name__)
                         result.extracted_content = ((result.extracted_content or "") +
@@ -212,9 +224,36 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
         state.observe(snapshot)
         if state.status != "running":
             return terminal()
-        return ActionResult(extracted_content=observation(snapshot))
+        return ActionResult(extracted_content=describe(snapshot))
 
-    @tools.action(description="Return to the original lesson tab after the Unit Test result or to report an inaccessible test. Give a reason. This does not close, submit, restart, or mark the test completed. Inspect the lesson menu for actual completion.")
+    @tools.action(description="Open the observed See Text transcript control in Explore/Practice and read its rendered source text. Give a reason. This never opens See Answer and is not used inside Test. The source is retained for later questions in this lesson.")
+    async def read_transcript(reason: str, browser_session: BrowserSession) -> ActionResult:
+        if not reason.strip():
+            return ActionResult(error="Give a non-empty reason for reading the source")
+        page = await browser_session.get_current_page()
+        snapshot = await settled_snapshot(page, settings)
+        site = snapshot.get('site', {})
+        if site.get('unitTestPage') or 'test' in site.get('step', '').casefold():
+            return ActionResult(error="Test has no transcript tool. Use the retained lesson source or an authorized Listening guess, then Next/Submit")
+        transcript = site.get('transcript', {})
+        if not transcript.get('available'):
+            return ActionResult(error="No recognized See Text control is visible. Inspect visible Transcript/Text/Script controls; never use See Answer")
+        if not transcript.get('open'):
+            controls = await visible_elements(page, '#seeAll')
+            if len(controls) != 1:
+                return ActionResult(error="The transcript control is not uniquely visible")
+            await controls[0].click()
+            snapshot = await settled_snapshot(page, settings)
+            transcript = snapshot.get('site', {}).get('transcript', {})
+        if not transcript.get('open') or not transcript.get('text', '').strip():
+            return ActionResult(error="Transcript click dispatched, but no rendered text is confirmed. Inspect before retrying")
+        text = transcript['text']
+        state.source_text[source_key(snapshot)] = text
+        logger.info('[SOURCE] lesson=%s; transcript read; characters=%s', site.get('lesson'), len(text))
+        return ActionResult(extracted_content='Read and retain the complete source before answering:\n' + text,
+                            long_term_memory='Source for ' + site.get('lesson', '') + ':\n' + text)
+
+    @tools.action(description="Return to the original lesson tab after the Unit Test result. Give a reason. This does not close, submit, restart, or mark the test completed. Inspect the lesson menu for actual completion.")
     async def return_to_lesson(reason: str, browser_session: BrowserSession) -> ActionResult:
         if not reason.strip():
             return ActionResult(error="Give a non-empty reason for returning")
