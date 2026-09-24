@@ -1,0 +1,168 @@
+"""Unit identity, completion evidence and action admission independent of the LLM."""
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+
+
+def normalized(value):
+    return " ".join(str(value).casefold().split())
+
+
+def unit_number(value):
+    match = re.search(r"\bunit\s+(\d+)\b", value, re.I)
+    return str(int(match[1])) if match else None
+
+
+def same_unit(left, right):
+    a, b = unit_number(left), unit_number(right)
+    if a and b:
+        return a == b
+    # Keep a numbered identity while accepting its title-only rendering inside a lesson.
+    def title(value):
+        return normalized(re.sub(r"^unit\s+\d+\s*[:.-]?\s*", "", value, flags=re.I))
+    return bool(title(left)) and title(left) == title(right)
+
+
+def forbidden_control(label):
+    # Cover common camelCase ids/classes as well as visible/accessibility labels.
+    label = re.sub(r"([a-z])([A-Z])", r"\1 \2", label)
+    label = re.sub(r"[_-]+", " ", label).lower()
+    if re.search(r"\b(show|reveal|view|see)\s+(?:the\s+|correct\s+)?answers?\b|\beye\b", label):
+        return "Answer-reveal/eye controls are forbidden"
+    if re.search(r"\b(microphone|start recording|record voice|record yourself|record answer)\b", label):
+        return "Microphone/recording controls are forbidden; skip the speaking exercise"
+    if re.search(r"\b(?:next|another|new)\s+unit\b", label):
+        return "Starting another unit is forbidden"
+    return None
+
+
+@dataclass
+class RunState:
+    unit: str | None = None
+    status: str = "running"
+    reason: str = ""
+    steps: int = 0
+    evidence: str = ""
+    include_unit_test: bool = True
+    _last: tuple | None = field(default=None, repr=False)
+    _repeats: int = field(default=0, repr=False)
+    _fingerprint: str | None = field(default=None, repr=False)
+    _unchanged: int = field(default=0, repr=False)
+
+    def lock_unit(self, title, snapshot):
+        title = title.strip()
+        candidates = snapshot.get("units", []) + snapshot.get("activeUnits", [])
+        cards = snapshot.get("currentUnitCards", [])
+        if len({normalized(card["label"]) for card in cards}) > 1:
+            return "More than one resumable unit is visible. Resolve the ambiguity before locking a unit"
+        resolved = [card["label"] for card in cards if normalized(title) in
+                    {normalized(card["title"]), normalized(card["label"]), normalized("Unit " + card["number"])}]
+        matches = resolved or [candidate for candidate in candidates if
+            normalized(title) == normalized(candidate) or
+            (unit_number(title) and same_unit(title, candidate) and normalized(candidate).startswith(normalized(title) + " "))
+        ]
+        if not title or not matches:
+            available = "; ".join(dict.fromkeys(candidates))[:400] or "none"
+            return "No matching current unit detected. Recognized candidates: " + available + ". Do not repeat the same lock request or click Continue while unlocked; inspect the current unit card."
+        numbered = {unit_number(x) for x in candidates if unit_number(x)}
+        if len(numbered) > 1:
+            return "More than one current unit is visible. Resolve the ambiguity before locking a unit"
+        canonical = max(matches, key=len)
+        if self.unit and not same_unit(self.unit, canonical):
+            return "The unit is already locked; changing units is forbidden"
+        self.unit = self.unit or canonical
+        return None
+
+    def observe(self, snapshot):
+        if self.status != "running" or not self.unit:
+            return
+        units = snapshot.get("units", [])
+        if len(units) == 1 and not same_unit(self.unit, units[0]):
+            self.stop("blocked", "The visible unit changed. Stopped before any further exercise interaction")
+            return
+        evidence = self.completion_evidence(snapshot)
+        if evidence:
+            self.evidence = evidence
+            self.stop("completed", "The requested scope has verified completion evidence: " + evidence)
+
+    def completion_evidence(self, snapshot):
+        if not self.unit or snapshot.get("login") or snapshot.get("error") or snapshot.get("conflict"):
+            return ""
+        current_matches = any(same_unit(self.unit, x) for x in snapshot.get("units", []))
+        site = snapshot.get("site", {})
+        lessons = site.get("lessons", [])
+        required = [lesson for lesson in lessons if normalized(lesson.get("skill", "")) != "speaking"]
+        if (current_matches and site.get("unit") and same_unit(self.unit, site["unit"])
+                and required and all(lesson.get("status") == "completed" for lesson in required)
+                and (not self.include_unit_test or site.get("unitTest", {}).get("status") == "completed")):
+            suffix = " and the unit test" if self.include_unit_test else " (unit test excluded by run configuration)"
+            return "The lesson menu marks every non-speaking lesson complete" + suffix
+        # An optional site-specific selector must point to THIS unit's completion indicator.
+        if current_matches and snapshot.get("completion"):
+            return "Configured unit completion indicator is visible"
+        for line in snapshot.get("text", "").splitlines():
+            if re.fullmatch(
+                r"(?:congratulations[!,. :]*\s*)?(?:unit(?:\s+\d+)?\s*[:\-]?\s+"
+                r"(?:(?:is|has been)\s+)?(?:completed|complete|finished)|"
+                r"(?:you (?:have )?)?(?:completed|finished)\s+(?:the\s+)?(?:current\s+)?unit(?:\s+\d+)?)[.!]?",
+                line.strip(), re.I,
+            ):
+                # Avoid negations, incomplete status and labels for a different unit on the dashboard.
+                if re.search(r"\b(?:not|incomplete|uncompleted)\b|\b(?:\d|\d\d)%", line, re.I):
+                    continue
+                number = unit_number(line)
+                if (number and number == unit_number(self.unit)) or (not number and current_matches):
+                    return line[:250]
+        return ""
+
+    def admit(self, name, params, snapshot, label="", control_type=""):
+        self.observe(snapshot)
+        if self.status != "running":
+            return self.reason
+        if snapshot.get("login") or snapshot.get("conflict"):
+            if name != "login_to_toeic":
+                return "Authentication is required. Only the deterministic login tool may interact with this page"
+        if name == "done" and params.get("success", True):
+            return "Unit completion has not been verified. Continue the current unit or report a blocked result"
+        if name in {"click", "input", "select_dropdown", "drag_and_drop", "answer_dropdown"}:
+            problem = forbidden_control(label)
+            if problem:
+                return problem
+            if control_type == "password":
+                return "Credential fields are reserved for deterministic authentication"
+            numbers = re.findall(r"\bunit\s+(\d+)\b", label, re.I)
+            if numbers and (not self.unit or any(str(int(n)) != unit_number(self.unit) for n in numbers)):
+                return "Lock the current unit first; controls for any other unit are blocked"
+            if name in {"input", "drag_and_drop", "select_dropdown", "answer_dropdown"} or re.search(r"\b(check|next|continue|resume|start)\b", label, re.I):
+                if not self.unit:
+                    return "Call lock_current_unit with the visible current unit title before entering exercises"
+            if name == "click" and not label.strip() and control_type not in {"radio", "checkbox", "text"}:
+                return "This control has no identifying text/metadata; do not click an unidentified icon"
+        return None
+
+    def track_action(self, name, params, snapshot, label=""):
+        fingerprint = hashlib.sha256(json.dumps({k: snapshot.get(k) for k in
+            ("url", "text", "units", "scroll", "checked", "site")}, sort_keys=True).encode()).hexdigest()
+        # Replace unstable DOM indices with semantic identity for repetition detection.
+        stable_params = {k: v for k, v in params.items() if k not in {"index", "seconds"}}
+        signature = (fingerprint, name, label, json.dumps(stable_params, sort_keys=True))
+        self._repeats = self._repeats + 1 if signature == self._last else 1
+        self._unchanged = self._unchanged + 1 if fingerprint == self._fingerprint else 1
+        self._last, self._fingerprint = signature, fingerprint
+        if self._repeats >= 3 or self._unchanged >= 12:
+            self.stop("blocked", "Repeated actions made no observable progress; inspect the browser before resuming")
+            return self.reason
+        return None
+
+    def stop(self, status, reason):
+        if self.status == "running":
+            self.status, self.reason = status, reason
+
+    def save(self, path, redactor):
+        data = {k: redactor(getattr(self, k)) if isinstance(getattr(self, k), str) else getattr(self, k)
+                for k in ("unit", "status", "reason", "steps", "evidence", "include_unit_test")}
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(path)
