@@ -7,3 +7,6 @@ logs/
 .toeic.lock
 .env.*
 !.env.example
+.idea
+backups/
+tests/
