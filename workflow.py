@@ -61,6 +61,10 @@ Continue may resume any lesson/step. Finish the active unfinished exercise first
     advance_test(reason=...) for navigation. It reads the displayed current/total
     counter and uses Next until the final question, then Submit. Never infer the
     total from memory, the passage, or how many questions you have answered.
+    Check testAdvance in tool observations: when ready=false, resolve its blocker
+    first. For an empty dropdown use answer_dropdown; inspecting or reading the
+    sentence does not select an answer. Never alternate inspect_toeic and
+    advance_test repeatedly on an unchanged question after a rejection.
     Submit in the numbered picker (#learning__tasksNav_s) is also available
     before the end; its presence is NOT permission to submit early.
     If the site says "You haven't answered all the test questions", cancel/stay

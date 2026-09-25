@@ -159,7 +159,8 @@ class TabFlowTests(unittest.IsolatedAsyncioTestCase):
 
     def test_unanswered_popup_cannot_exit_or_skip_and_next_needs_no_check(self):
         snap = screen('B', test=True)
-        snap['site']['unitTestPage'].update(question='7', answers=[{'selected': [{'checked': False}]}])
+        snap['site']['unitTestPage'].update(question='7', questionEnd=7, questionTotal=30,
+                                          answers=[{'id': 'q7', 'selected': [{'checked': False}]}])
         for action, label in [('switch', ''), ('return_to_lesson', ''), ('click', 'X'), ('click', 'Next')]:
             self.assertIsNotNone(self.state.admit(action, {}, snap, label))
         snap['site']['unitTestPage']['answers'][0]['selected'][0]['checked'] = True
@@ -167,7 +168,8 @@ class TabFlowTests(unittest.IsolatedAsyncioTestCase):
 
     def test_lesson_test_blocks_exit_but_result_releases_it(self):
         snap = screen('A')
-        snap['site'].update(learning=True, step='Step 3: Test', question='1 / 5')
+        snap['site'].update(learning=True, step='Step 3: Test', question='1 / 5',
+                            inputs=[{'id': 'question-1_answer-1', 'type': 'radio', 'checked': True}])
         self.assertIsNotNone(self.state.admit('click', {}, snap, 'Lesson 1: Meeting'))
         self.assertIsNotNone(self.state.admit('click', {}, snap, 'Check Answer'))
         self.assertIsNone(self.state.admit('click', {}, snap, 'Close'))  # An unrelated blocking dialog can still close.
@@ -205,7 +207,7 @@ class TranscriptToolTests(unittest.IsolatedAsyncioTestCase):
             result = await self.tools.actions['read_transcript']('Read source', self.browser)
         controls.assert_awaited_once_with(self.page, '#seeAll')
         self.control.click.assert_awaited_once()
-        self.assertIn('Tony', result.long_term_memory)
+        self.assertIn('Tony', result.extracted_content)
         self.assertEqual(self.state.source_text[source_key(self.snap)], self.opened['site']['transcript']['text'])
 
     async def test_already_open_transcript_is_not_toggled_closed(self):

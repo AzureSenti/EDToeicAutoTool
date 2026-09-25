@@ -6,6 +6,7 @@ import re
 import time
 
 from authentication import inspect_page
+from quiz_navigation import advance_decision
 
 
 def content_key(snapshot):
@@ -84,6 +85,9 @@ def resume_guidance(snapshot):
         mode, instruction = 'test', (
             'Continue the active Test; if its introduction is shown, use the visible Start Test control. '
             'Answer each visible question and then use advance_test. Do not restart the lesson order.')
+        _, problem = advance_decision(snapshot)
+        if problem:
+            instruction += ' Before requesting navigation: ' + problem
     elif site.get('learning'):
         mode = 'lesson'
         instruction = ('This lesson is marked Completed. Choose unfinished non-speaking work in the locked unit.'
@@ -105,8 +109,12 @@ def observation(snapshot):
     )}
     result['resumeGuidance'] = resume_guidance(snapshot)
     is_test = bool(site.get('unitTestPage')) or 'test' in site.get('step', '').casefold()
+    if is_test and not site.get('testScore'):
+        kind, problem = advance_decision(snapshot)
+        result['testAdvance'] = {'ready': not bool(problem), 'action': kind, 'blocker': problem}
     result['interactionPolicy'] = (
         'TEST: Answer every visible question, verify selection, then call advance_test. '
+        'If testAdvance.ready is false, resolve its blocker first. Reading the question or calling inspect_toeic does not enter an answer. '
         'The tool chooses Next/Submit using the rendered current/total question count. '
         'A visible Submit button does not mean this is the final question. Never infer the total from memory. '
         'If the site warns that questions are unanswered, cancel the warning and finish them; never confirm Submit. '

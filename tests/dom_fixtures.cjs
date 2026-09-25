@@ -182,6 +182,41 @@ const options = {origins: ['https://toeic.test'], unitSelector: '', completionSe
                 'https://edtoeic.engdis.com/Runtime/learningArea.html');
             assert.equal((await probe()).site.unitTest.status, 'completed');
         });
+        const testShell = counter => '<div id="learning__dropDownListW_lessons"><h2>Unit 5: Technology</h2></div>' +
+            '<div id="learning__dropDownListTitleW_lessons">Lesson 4: Preparing for Part 5</div>' +
+            '<div id="learning__dropDownListTitleW_steps">Step 3: Test</div>' +
+            '<div id="rightDiv">Delivery time <span>3 / 5</span><input value="orders"></div>' +
+            '<nav class="learning__tasksNav">' + counter + '<a id="learning__nextItem">Next</a>' +
+            '<a id="learning__tasksNav_s">Submit</a></nav>';
+        const lessonURL = 'https://edtoeic.engdis.com/Runtime/learningArea.html';
+        await test('split rendered counter is read; question fractions and hidden counters are excluded', async () => {
+            await set(testShell('<div><span>1</span><span> / </span><span>5</span></div>' +
+                '<div style="display:none">5 / 5</div>'), lessonURL);
+            const site = (await probe()).site;
+            assert.equal(site.question, '1/5');
+            assert.equal(site.testNavigation.current, 1);
+            assert.equal(site.testNavigation.total, 5);
+            assert.ok(site.testNavigation.counterEvidence.some(item => item.text === '1 / 5'));
+            assert.deepEqual(site.testNavigation.controls.map(item => item.kind), ['next', 'submit']);
+        });
+        await test('nested duplicate counter wrappers do not create ambiguity', async () => {
+            await set(testShell('<div><div><span>2</span> / <span>5</span></div></div>'), lessonURL);
+            assert.equal((await probe()).site.question, '2/5');
+        });
+        await test('conflicting rendered counters fail closed', async () => {
+            await set(testShell('<div>1 / 5</div><div>5 / 5</div>'), lessonURL);
+            const site = (await probe()).site;
+            assert.equal(site.question, '');
+            assert.equal(site.testNavigation.total, null);
+            assert.equal(site.testNavigation.counterEvidence.length, 2);
+        });
+        await test('missing counter never inferred from question fraction or early Submit', async () => {
+            await set(testShell(''), lessonURL);
+            const nav = (await probe()).site.testNavigation;
+            assert.equal(nav.current, null);
+            assert.equal(nav.total, null);
+            assert.ok(nav.controls.some(item => item.kind === 'submit'));
+        });
         console.log(`${passed} DOM fixture tests passed`);
     } finally {
         await browser.close();

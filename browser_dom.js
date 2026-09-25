@@ -243,8 +243,17 @@ function(mode, options, secrets) {
     const inputs = right ? [...right.querySelectorAll('input,textarea')].filter(visible)
         .filter(el => el.type !== 'password').map(el => ({id: el.id, name: el.name, type: el.type,
             value: el.value, checked: !!el.checked, disabled: !!el.disabled})) : [];
-    const questionNumber = shown.filter(el => el.children.length === 0).map(label)
-        .find(t => /^\d+\s*\/\s*\d+$/.test(t)) || '';
+    // Counters can split the current number, slash and total across spans.
+    // Read their rendered parent text; never mistake a fraction in the question
+    // or a hidden picker item for the navigation counter.
+    const counterCandidates = siteHost ? shown.filter(el =>
+        !el.matches('html,body') && !el.closest('#rightDiv,#learning__dropDownListW_lessons') &&
+        el.closest('[id^="learning__"],[class*="learning__"]'))
+        .map(el => ({text: (el.innerText || '').trim().replace(/\s+/g, ' '),
+            id: el.id || '', tag: el.tagName.toLowerCase()}))
+        .filter(item => /^\d+\s*\/\s*\d+$/.test(item.text)) : [];
+    const counterValues = [...new Set(counterCandidates.map(item => item.text.replace(/\s/g, '')))];
+    const questionNumber = counterValues.length === 1 ? counterValues[0] : '';
     const currentTasks = matches('#learning__tasksNav_pager .learning__tasksNav_task--current');
     const currentTask = currentTasks.length === 1 ? currentTasks[0] : null;
     const dragActivity = dropZones.length || bankTiles.length ? {
@@ -309,6 +318,7 @@ function(mode, options, secrets) {
         current: unitTestPage ? Number(unitTestPage.question) || null : lessonCounter ? Number(lessonCounter[1]) : null,
         end: unitTestPage ? unitTestPage.questionEnd : lessonCounter ? Number(lessonCounter[1]) : null,
         total: unitTestPage ? unitTestPage.questionTotal : lessonCounter ? Number(lessonCounter[2]) : null,
+        counterEvidence: unitTestPage ? [] : counterCandidates,
         controls: navigationControls, pager: pagerItems,
     } : null;
     // Inspect the rendered warning, including the same-origin Colorbox iframe.

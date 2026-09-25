@@ -5,7 +5,7 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from quiz_navigation import advance_decision, navigation_intent
+from quiz_navigation import advance_decision, advance_progress, navigation_intent
 from drag_state import drag_context, leaves_drag_activity, placement_problem, placement_signature
 
 
@@ -65,6 +65,8 @@ class RunState:
     source_text: dict[str, str] = field(default_factory=dict, repr=False)
     drag_completed: dict[tuple, str] = field(default_factory=dict, repr=False)
     guard_rejections: int = 0
+    test_advance_rejections: int = 0
+    _test_progress: str | None = field(default=None, repr=False)
     _guard_progress: tuple | None = field(default=None, repr=False)
     _last: tuple | None = field(default=None, repr=False)
     _repeats: int = field(default=0, repr=False)
@@ -181,6 +183,17 @@ class RunState:
                       + (self.drag_progress_problem(snapshot) or 'Inspect current task progress.'))
         return self.guard_rejections
 
+    def reject_test_advance(self, snapshot, problem):
+        progress = json.dumps(advance_progress(snapshot), sort_keys=True, ensure_ascii=False)
+        if progress != self._test_progress:
+            self.test_advance_rejections = 0
+        self._test_progress = progress
+        self.test_advance_rejections += 1
+        if self.test_advance_rejections >= 3:
+            self.stop('blocked', 'Test navigation was rejected 3 times without an answer or question change. '
+                      + problem)
+        return self.test_advance_rejections
+
     def admit(self, name, params, snapshot, label="", control_type="", metadata=""):
         self.observe(snapshot)
         if self.status != "running":
@@ -251,7 +264,7 @@ class RunState:
 
     def save(self, path, redactor):
         data = {k: redactor(getattr(self, k)) if isinstance(getattr(self, k), str) else getattr(self, k)
-                for k in ("unit", "status", "reason", "steps", "evidence", "include_unit_test", "guard_rejections")}
+                for k in ("unit", "status", "reason", "steps", "evidence", "include_unit_test", "guard_rejections", "test_advance_rejections")}
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         temporary.replace(path)

@@ -83,12 +83,12 @@ def advance_decision(snapshot):
     site = snapshot.get("site", {})
     if site.get("incompleteSubmission"):
         return None, "Cancel the unanswered-questions warning and finish the missing questions; never confirm Submit."
-    span = question_range(snapshot)
-    if not span:
-        return None, "The current/total Test question count is not confirmed. Call inspect_toeic; do not guess the final question."
     problem = answer_problem(snapshot)
     if problem:
         return None, problem
+    span = question_range(snapshot)
+    if not span:
+        return None, "The rendered current/total Test counter is missing or ambiguous. Do not repeat advance_test or guess Submit. Inspect the visible navigation counter/picker; a fresh observation is attached."
     if span[1] < span[2]:
         return "next", None
     missing = sorted({item["number"] for item in (site.get("testNavigation") or {}).get("pager", [])
@@ -96,3 +96,20 @@ def advance_decision(snapshot):
     if missing:
         return None, "The question picker still marks unanswered items: " + ", ".join(map(str, missing)) + ". Finish them before Submit."
     return "submit", None
+
+
+def advance_progress(snapshot):
+    """Semantic progress only: ignore clocks, tool reasons, focus and overlays."""
+    site = snapshot.get('site', {})
+    popup = site.get('unitTestPage') or {}
+    return {
+        'unit': site.get('unit') or popup.get('unit'),
+        'lesson': site.get('lesson'), 'step': site.get('step'),
+        'question': site.get('question') or popup.get('question'),
+        'range': question_range(snapshot), 'questionText': site.get('questionText'),
+        'inputs': [{k: item.get(k) for k in ('id', 'name', 'type', 'value', 'checked')}
+                   for item in site.get('inputs', [])],
+        'dropdowns': [{k: item.get(k) for k in ('id', 'selected')} for item in site.get('dropdowns', [])],
+        'dropZones': [{k: item.get(k) for k in ('id', 'text')} for item in site.get('dropZones', [])],
+        'answers': popup.get('answers'),
+    }

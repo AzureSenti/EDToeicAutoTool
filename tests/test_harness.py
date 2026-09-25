@@ -425,7 +425,7 @@ class DragTests(unittest.IsolatedAsyncioTestCase):
                 return "session"
             async def evaluate(self, script):
                 return '{"width": 1000, "height": 800}'
-        element = SimpleNamespace(evaluate=AsyncMock(), get_bounding_box=AsyncMock(return_value={"x": 10, "y": 20, "width": 30, "height": 40}))
+        element = SimpleNamespace(evaluate=AsyncMock(return_value='True'), get_bounding_box=AsyncMock(return_value={"x": 10, "y": 20, "width": 30, "height": 40}))
         with self.assertRaises(RuntimeError):
             await physical_drag(browser, SessionPage(), element, element)
         self.assertEqual(events[1]["x"], 25)

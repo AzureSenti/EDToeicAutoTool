@@ -229,6 +229,18 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
             'and revisit missing questions. Close its overlay before answering. An entered selection does not prove it was saved.',
             memory='An incomplete-Test submission was cancelled. Finish missing questions; never confirm that warning.')
 
+    def rejected_test_advance(snapshot, problem):
+        attempts = state.reject_test_advance(snapshot, problem)
+        nav = snapshot.get('site', {}).get('testNavigation') or {}
+        logger.info('[TEST] advance rejected=%s/3; count=%s; counter evidence=%s; reason=%s',
+                    attempts, question_range(snapshot), nav.get('counterEvidence', []), problem)
+        if state.status != 'running':
+            return terminal()
+        return ActionResult(error=problem,
+            extracted_content='Navigation was NOT executed. Resolve testAdvance.blocker before another advance_test. '
+                'Do not alternate advance_test and inspect_toeic without changing the answer or resolving the counter.\n' + describe(snapshot),
+            include_extracted_content_only_once=True)
+
     async def advance_current_test(browser):
         page = await browser.get_current_page()
         snapshot = await settled_snapshot(page, settings)
@@ -240,16 +252,15 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
         if not test_in_progress(snapshot):
             return ActionResult(error='No active Test question is confirmed. Inspect the screen; a result page must not advance to another lesson automatically.')
         kind, problem = advance_decision(snapshot)
-        problem = problem or state.admit('advance_test', {}, snapshot)
+        problem = state.admit('advance_test', {}, snapshot) or problem
         if problem:
-            return ActionResult(error=problem, extracted_content=describe(snapshot),
-                                include_extracted_content_only_once=True)
+            return rejected_test_advance(snapshot, problem)
         controls = [c for c in (snapshot['site'].get('testNavigation') or {}).get('controls', []) if c.get('kind') == kind]
         # Prefer the normal bottom Next/Submit over the numbered picker toolbar.
         preferred = [c for c in controls if c.get('id') == 'learning__nextItem']
         controls = preferred or controls
         if len(controls) != 1:
-            return ActionResult(error=f'No unique visible {kind.title()} control is confirmed. Inspect or close the question picker overlay; do not guess a different button.')
+            return rejected_test_advance(snapshot, f'No unique visible {kind.title()} control is confirmed. Inspect or close the question picker overlay; do not guess a different button.')
         if state.track_action('advance_test', {'kind': kind}, snapshot, kind):
             return terminal()
         logger.info('[TEST] current/end/total=%s; navigation=%s; control=%s', question_range(snapshot), kind, controls[0].get('id') or controls[0]['label'])
@@ -258,7 +269,7 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                 await click_observed_control(browser, page, settings, snapshot, controls[0])
             updated = await tab_flow.observe(browser, previous_snapshot=snapshot, timeout=15)
         except ValueError as exc:
-            return ActionResult(error=str(exc))
+            return rejected_test_advance(snapshot, str(exc))
         except Exception as exc:
             logger.info('[TEST] navigation outcome unconfirmed (%s)', type(exc).__name__)
             return ActionResult(extracted_content='The navigation outcome is unconfirmed. Call inspect_toeic before another Next/Submit; never repeat the click blindly.')
@@ -301,6 +312,12 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                         return ActionResult(error="Element is stale. Observe the page again")
                     label, metadata, control_type = control_description(node)
                     nav_identity = navigation_identity(node)
+                if name == 'advance_test':
+                    if not str(params.get('reason', '')).strip():
+                        return ActionResult(error='Explain why Test navigation is needed in reason')
+                    # Use the same settled observation and bounded recovery as
+                    # generic Next/Submit, instead of a terse preflight rejection.
+                    return await advance_current_test(browser_session)
                 if (name == 'click' and test_in_progress(snapshot)
                         and navigation_intent(label, metadata) and not forbidden_control(metadata)):
                     # A premature Submit proposal becomes the correct Next action
