@@ -5,6 +5,9 @@ import json
 import re
 from dataclasses import dataclass, field
 
+from quiz_navigation import advance_decision, navigation_intent
+from drag_state import drag_context, leaves_drag_activity, placement_problem, placement_signature
+
 
 def normalized(value):
     return " ".join(str(value).casefold().split())
@@ -41,8 +44,9 @@ def forbidden_control(label):
 def test_in_progress(snapshot):
     site = snapshot.get('site', {})
     popup = site.get('unitTestPage') or {}
-    return bool(popup.get('question') or (site.get('learning') and 'test' in site.get('step', '').casefold()
-                                        and site.get('question') and not site.get('testScore')))
+    return bool(site.get('incompleteSubmission') or popup.get('question') or
+                (site.get('learning') and 'test' in site.get('step', '').casefold()
+                 and (site.get('question') or site.get('testNavigation')) and not site.get('testScore')))
 
 
 def source_key(snapshot):
@@ -59,6 +63,9 @@ class RunState:
     evidence: str = ""
     include_unit_test: bool = True
     source_text: dict[str, str] = field(default_factory=dict, repr=False)
+    drag_completed: dict[tuple, str] = field(default_factory=dict, repr=False)
+    guard_rejections: int = 0
+    _guard_progress: tuple | None = field(default=None, repr=False)
     _last: tuple | None = field(default=None, repr=False)
     _repeats: int = field(default=0, repr=False)
     _fingerprint: str | None = field(default=None, repr=False)
@@ -95,6 +102,16 @@ class RunState:
         if len(units) == 1 and not same_unit(self.unit, units[0]):
             self.stop("blocked", "The visible unit changed. Stopped before any further exercise interaction")
             return
+        context = drag_context(snapshot)
+        if context:
+            signature = placement_signature(snapshot)
+            if self.drag_completed.get(context) != signature:
+                self.drag_completed.pop(context, None)
+            progress = snapshot['site']['dragActivity'].get('taskProgress')
+            if progress == 'completed' and not placement_problem(snapshot):
+                self.drag_completed[context] = signature
+            elif progress == 'incomplete':
+                self.drag_completed.pop(context, None)
         evidence = self.completion_evidence(snapshot)
         if evidence:
             self.evidence = evidence
@@ -102,6 +119,8 @@ class RunState:
 
     def completion_evidence(self, snapshot):
         if not self.unit or snapshot.get("login") or snapshot.get("error") or snapshot.get("conflict"):
+            return ""
+        if self.drag_progress_problem(snapshot):
             return ""
         current_matches = any(same_unit(self.unit, x) for x in snapshot.get("units", []))
         site = snapshot.get("site", {})
@@ -130,7 +149,39 @@ class RunState:
                     return line[:250]
         return ""
 
-    def admit(self, name, params, snapshot, label="", control_type=""):
+    def drag_progress_problem(self, snapshot):
+        context = drag_context(snapshot)
+        if not context:
+            return None
+        problem = placement_problem(snapshot)
+        if problem:
+            return problem
+        if self.drag_completed.get(context) != placement_signature(snapshot):
+            return ('All targets contain tiles, but this drag task has no confirmed Completed indicator. '
+                    'Use Check Answer if available, then open the numbered question picker and inspect the CURRENT task. '
+                    'It must show Completed before leaving; close the picker after inspection. '
+                    'A Check click or successful drag call alone does not complete the task.')
+        return None
+
+    def recover_drag_navigation(self, snapshot):
+        """Bound rejected navigation separately from dispatched actions.
+
+        Opening/closing menus or choosing a different blocked index must not
+        reset this budget. A changed activity or changed entered tiles can.
+        """
+        progress = (drag_context(snapshot), placement_signature(snapshot))
+        if progress != self._guard_progress:
+            self.guard_rejections = 0
+        self._guard_progress = progress
+        self.guard_rejections += 1
+        if self.guard_rejections >= 6:
+            site = snapshot.get('site', {})
+            self.stop('blocked', 'The model repeatedly tried to leave unfinished work after current-activity guidance. '
+                      + site.get('lesson', '') + ' / ' + site.get('step', '') + ': '
+                      + (self.drag_progress_problem(snapshot) or 'Inspect current task progress.'))
+        return self.guard_rejections
+
+    def admit(self, name, params, snapshot, label="", control_type="", metadata=""):
         self.observe(snapshot)
         if self.status != "running":
             return self.reason
@@ -140,16 +191,27 @@ class RunState:
         if name == "done" and params.get("success", True):
             return "Unit completion has not been verified. Continue the current unit or report a blocked result"
         site = snapshot.get('site', {})
+        if not test_in_progress(snapshot) and leaves_drag_activity(name, label, metadata):
+            problem = self.drag_progress_problem(snapshot)
+            if problem:
+                return problem
+        if site.get('incompleteSubmission') and name not in {'inspect_toeic', 'wait', 'done'}:
+            return "Cancel the unanswered-questions warning and resume the Test. Never confirm this incomplete submission"
+        if name == 'advance_test' and not self.unit:
+            return "Lock the visible current unit before advancing a Test"
         if test_in_progress(snapshot):
             if name in {'switch', 'return_to_lesson'} or (name == 'click' and
                     re.search(r'^(?:x|home|(?:close|exit|quit)\s+(?:test|quiz))(?:\s+unit\s+\d+)?$|^Lesson\s+\d+', label, re.I)):
                 return "A Test is in progress. Answer and use Next/Submit; do not leave or restart it because an answer is uncertain"
             if name == 'click' and re.search(r'\b(check|transcript|see text)\b', label, re.I):
                 return "Test uses answer, Next, Submit. CHECK and transcript are not required"
-            popup = site.get('unitTestPage') or {}
-            if name == 'click' and re.search(r'\b(next|submit)\b', label, re.I) and popup.get('answers'):
-                if any(not any(choice.get('checked') for choice in panel.get('selected', [])) for panel in popup['answers']):
-                    return "Select one response for every visible test question before Next/Submit. Use a guess only if authorized"
+            intent = navigation_intent(label) if name == 'click' else None
+            if intent or name == 'advance_test':
+                kind, problem = advance_decision(snapshot)
+                if problem:
+                    return problem
+                if intent and intent != kind:
+                    return "The visible question counter requires " + kind.title() + ". Use advance_test instead of guessing a navigation button"
         elif name == 'click' and re.search(r'\b(next|start test)\b', label, re.I):
             if site.get('transcript', {}).get('available') and source_key(snapshot) not in self.source_text:
                 return "Read the available lesson transcript with read_transcript before advancing; playback alone is insufficient"
@@ -189,7 +251,7 @@ class RunState:
 
     def save(self, path, redactor):
         data = {k: redactor(getattr(self, k)) if isinstance(getattr(self, k), str) else getattr(self, k)
-                for k in ("unit", "status", "reason", "steps", "evidence", "include_unit_test")}
+                for k in ("unit", "status", "reason", "steps", "evidence", "include_unit_test", "guard_rejections")}
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         temporary.replace(path)

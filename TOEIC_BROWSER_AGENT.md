@@ -27,6 +27,19 @@ Complete user-assigned units on `edtoeic.engdis.com` through the authorized brow
 - A successful tool call establishes an attempted action. Confirm its effect in the UI before relying on it.
 - Do not store passwords, cookies, tokens, or unrelated account information in rule files.
 
+### Custom dropdown references in the Python runtime
+
+- Use `dropdowns.id` as `answer_dropdown.blank_id`, or `dropdowns.number` as `blank_number`. Numbers are 1-based and local to the current question; read them again after changing questions.
+- A visible selected label can have its own DOM ID, distinct from the dropdown wrapper. Do not infer the wrapper ID by editing a string. The adapter can resolve an actually observed descendant ID when its owner is unambiguous. Duplicate aliases can use the uniquely open owning dropdown; otherwise supply the current canonical ID or number.
+- If the tool rejects a stale/unknown/ambiguous reference, use the fresh observation returned with the error. Do not repeat the same rejected ID or move to Next while that blank is unanswered.
+- After an option click, verify the rendered selected value. A valid selection alone does not establish saved task completion. Never use See Answer to resolve an interaction failure.
+
+### Manual handoff after the Python worker stops
+
+- The Python harness launches a dedicated browser independently and attaches over local CDP. Stopping the worker releases its controller connection and leaves the browser window available for inspection or manual work.
+- Close that dedicated window yourself when finished. Do not operate it manually while another worker is running. A later run can reuse its live endpoint and existing tabs.
+- If an older/locked profile has no reachable debugging endpoint, leave it untouched and report that the user should finish manual work and close that window before restarting. Do not kill it or silently switch to a temporary profile.
+
 ## Listening and video
 
 1. Identify the media and available transcript/text/caption controls.
@@ -43,6 +56,7 @@ Confirm these patterns on the live interface; lessons may differ.
 - Home: `/EdToeic1#/home`. Learning activities: `/Runtime/learningArea.html`, sometimes with a version query.
 - Top menus select Lesson and Step. Lessons often contain Explore, Practice, and Test, sometimes with an introduction.
 - Bottom navigation advances questions. The final test action may change from Next to Submit.
+- The numbered question picker can expose Submit (`#learning__tasksNav_s`) before the final question. Read the live current/total counter; the presence of Submit does not establish readiness to submit.
 - Selecting a question in numbered navigation can leave an overlay open. Close it before interacting with the question.
 - Lesson menus/home show completion indicators. A result screen provides the actual test score.
 
@@ -68,6 +82,8 @@ Confirm these patterns on the live interface; lessons may differ.
 
 Read the assignment and this guide. Inspect the live unit, lesson, step, question, and completion indicators. Identify unfinished work in scope and speaking activities to skip. Do not rely on remembered tab identifiers or earlier completion claims.
 
+The unit's Continue control can resume any lesson and step. There is no requirement to restart at Lesson 1 or complete lessons in numeric order. Prioritize the active unfinished non-speaking exercise, then audit the remaining lesson statuses. Skip lessons already marked Completed. A plan is provisional: revise it when the live resume position differs.
+
 ### Explore
 
 Read instructions and introductory material. Process media using the rules above. Advance only after inspecting the current screen and any required interaction.
@@ -85,6 +101,10 @@ Read instructions and introductory material. Process media using the rules above
 ### Test
 
 Start the test, answer all accessible questions, and confirm entered states. Inspect the submission screen for unanswered items. Submit when within scope, wait for the result, and report only the displayed outcome. A submitted test and a perfect score are different outcomes.
+
+Read the rendered current/total question count on every page. For a displayed question range, use its final number when deciding whether more pages remain. Never infer the total from memory, passage length, or the number of questions already answered. In the Python harness, call `advance_test(reason=...)` after answering all visible questions. It checks the counter and entered responses, selects Next while questions remain, and permits Submit only at the displayed end with no explicit unanswered markers in the visible picker. A last-page selection alone does not prove all earlier answers were saved.
+
+If the site warns **"You haven't answered all the test questions"**, cancel submission with the visibly identified Cancel/Stay/return-to-test control. Never confirm with OK, Yes, or Submit. Resume the unfinished questions, revisiting earlier items through numbered navigation when necessary. Close the picker overlay before answering. Recheck the actual selected values and saved progress instead of assuming earlier clicks were accepted. The Python adapter detects this warning, cancels through a fresh DOM control (including iframe controls), discards the stale requested action, and returns the updated question state. If the cancellation control cannot be identified uniquely, report that specific uncertainty rather than clicking an unidentified button.
 
 Tests normally have no Check Answer or transcript controls. Use source facts retained from Explore/Practice, select an answer, confirm it, then Next; Submit after the last question. Do not leave the Test to hunt for nonexistent controls or repeatedly reopen the same lesson. If the run explicitly authorizes guessing unavailable Listening, choose an option and continue while recording that it was a guess. Reading still requires reasoning from its visible material.
 
@@ -115,12 +135,17 @@ Continue through assigned lessons and any included unit test. Audit the lesson l
 ### Drag and drop
 
 - Map answer tiles to blanks or visible category headings before dragging.
+- Read `dropZones.prompt` for the definition/category, `dropZones.items` for actual placed tiles, and `bankTiles` for available answers. A definition printed in an empty target is not an entered answer.
+- In the observed matching layout, the bank is under `#bankContainer` / `.prMT_T2T__wordsBankWrapper`; its inner `.dndZone` can have an ID such as `undefined_6`. Bank IDs do not always start with `bank_`. Identify the bank from its rendered container, exclude it from answer targets, and use freshly observed tile selectors.
 - Identify source and target from fresh UI evidence and use their current bounds.
 - After each drop, confirm that the intended text is inside the target.
+- Confirm an actual answer tile inside the target, not a matching word in a definition or a successful mouse-dispatch result. Re-read the remaining bank and current task progress.
 - Recompute remaining tile positions after every drop; the answer bank may rearrange.
 - Classes such as `.dnditem` and `.dndZone` have appeared on this site. Use them only after confirming the current DOM and only if the runtime permits it.
 - IDs such as `undefined_0` do not identify category meaning; read the visible heading.
 - If dragging only selects text or does nothing, inspect overlays, disabled controls, and feedback state. Use a supported return-to-edit action. Navigate away and back only after considering whether entered work may be lost.
+- Never use Next, numbered navigation, or lesson/step changes to bypass a failed or ambiguous drag. Finish all required targets, check answers when available, and verify the current task's Completed indicator. If the indicator is not visible, open the numbered picker and inspect the current item, then close the overlay. A completed-state observation is valid only for the same activity and unchanged placed answers.
+- The Python harness logs every drag rejection as `[DRAG] failed`, along with separate preflight, tile-placement and task-progress diagnostics. Report an unresolved adapter error explicitly rather than claiming that the activity was completed.
 
 ## Reliability and efficiency
 
@@ -132,6 +157,9 @@ Continue through assigned lessons and any included unit test. Audit the lesson l
 - Never save fixed screen coordinates as reusable knowledge.
 - Reload only for a genuine failure after considering unsaved work.
 - After repeated action failures, inspect the cause and change the approach. Report a concrete blocker if no supported recovery works.
+- Distinguish a rejected action from a dispatched click. When the guard says an unfinished drag task prevents navigation, the menu was not clicked. Resume the current exercise using its rendered bank and targets; do not treat the rejection as a broken menu or repeatedly click the same lesson index.
+- The Python runtime supplies fresh resume guidance and temporarily prioritizes an active unfinished drag task or Test in the agent plan. It handles rejected drag navigation through a separate bounded recovery flow, preserving the unfinished-task restriction. Repeated rejection after guidance remains a reported blocker, never a reason to submit or skip unfinished work.
+- An input button may expose its caption through its `value` attribute instead of text content. Read that caption to identify the control; never interpret an empty text node as permission to click it. Only button captions belong in control metadata, not credential or answer-field values.
 
 ## Persisting new knowledge
 

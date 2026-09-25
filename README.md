@@ -8,12 +8,15 @@ Use the existing Python 3.12 environment and pinned Browser Use 0.13.10:
 
 ```powershell
 uv sync --locked
+uv run python agent.py --list-providers
 uv run python agent.py --check-env
 uv run python agent.py --login-only
 uv run python agent.py
 ```
 
-Configure credentials and the Google API key locally in `.env`, following `.env.example`. Do not paste them into prompts or rule files. `GOOGLE_MODEL` and optional `GOOGLE_FALLBACK_MODEL` retain their existing behavior. Close any browser left by an earlier harness process before reopening the same profile. The process lock prevents simultaneous harness runs; it does not replace Chromium's profile lock.
+Configure TOEIC credentials and the selected model locally in `.env`, following `.env.example`. The harness supports Google, OpenAI, Anthropic, OpenRouter, DeepSeek, Groq, native Ollama, LM Studio, and other OpenAI-compatible servers. See [MODEL_PROVIDERS.md](MODEL_PROVIDERS.md) for configuration examples, local model setup, structured-output modes and independent fallback providers. Existing `GOOGLE_MODEL`, `GOOGLE_API_KEY` and `GOOGLE_FALLBACK_MODEL` configurations still work when the new settings are absent.
+
+Do not paste credentials into prompts or rule files. `--list-providers` requires no credentials; `--check-env` validates configuration and constructs the selected adapters without making API requests. `--login-only` only requires TOEIC credentials. Close any browser left by an earlier harness process before reopening the same profile. The process lock prevents simultaneous harness runs; it does not replace Chromium's profile lock.
 
 Exit codes: `0` for verified scope completion or a successful diagnostic command, `2` for incomplete/blocked work, and `130` for interruption. Reaching the step/time budget is not completion.
 
@@ -52,15 +55,21 @@ These observations informed the code changes. They are not a claim that the revi
 - `browser_dom.js`: rendered-UI inspection and the existing local credential form adapter.
 - `ui_state.py`: stable-content waits, concise observations, and deterministic element helpers.
 - `exercise_tools.py`: action guards, inspection, scoped dropdown selection and physical dragging.
+- `quiz_navigation.py`: question-count decisions and visible Test answer checks before Next/Submit.
+- `drag_state.py`: separates entered drag tiles from the site's current-task completion evidence.
 - `run_state.py`: immutable unit identity, completion evidence and stalled-action detection.
 - `workflow.py`: task prompt and adapter instructions, reading `TOEIC_BROWSER_AGENT.md`.
 - `TOEIC_BROWSER_AGENT.md`: reusable English instructions, without current progress.
 - `settings.py`: local configuration and redacted logs.
+- `llm_config.py`: provider definitions, environment parsing, legacy compatibility and vision/timeout policy.
+- `llm_factory.py`: construction of the selected Browser Use model adapters.
+- `MODEL_PROVIDERS.md`: cloud API and local model configuration examples.
 
 Example custom calls, using identifiers and choices actually returned by the current page:
 
 ```text
 inspect_toeic(reason="Read the current question and selected answers")
+advance_test(reason="Every visible Test question has an entered answer")
 read_transcript(reason="Read and retain this lesson's source before answering")
 lock_current_unit(unit_title="<observed current unit>")
 answer_dropdown(blank_id="<observed blank ID>")
@@ -126,3 +135,55 @@ The observed Unit 5 Listening paper icon is `#seeAll` (See Text), not `#SeeAnswe
 An active lesson Test or Unit Test uses answer → observe → Next, ending with Submit. It does not require Check or searching for a transcript. Leaving an active test through the lesson/step menu, its identified exit controls, or switching away is blocked; a genuine unrecoverable issue can still be reported with a failed `done` result. Unit Test Next/Submit also rejects unanswered visible radio groups. The source cache is local to one run; restarting reobserves the site.
 
 Unit Test completion is recognized from its visible View Results link in the locked lesson menu, without opening the answer-review page. A lesson Test score alone remains insufficient for unit completion.
+
+## Preventing premature Test submission
+
+The supplied failure log showed the model inventing a three-question total and clicking `#learning__tasksNav_s`, a Submit control available before the end. It then tried to confirm the site's unanswered-questions warning; the unnamed input button was rejected repeatedly until stalled-action detection stopped the run.
+
+`advance_test(reason=...)` reads the rendered current/total counter (including question ranges in a Unit Test), checks the visible entered responses, and chooses Next while questions remain. Generic Next/Submit proposals in an active Test go through the same guard, so an early Submit proposal uses Next when the current answers are entered. At the displayed end, explicit unanswered markers in the visible question picker block submission. A missing counter or unfamiliar answer layout produces a diagnostic, never a guessed submission.
+
+If the site still reports unanswered questions, the adapter cancels using the uniquely identified Cancel/Stay control, including controls inside the same-origin warning iframe. It discards the pending model action before looking up a stale index or counting repeated clicks. The observation tells the worker to finish or revisit missing questions. Unknown or ambiguous cancellation controls remain blocked; OK/Submit is never a fallback. Input-button captions are now read from `value` as well as text/ARIA labels.
+
+Look for `[TEST] model navigation proposal`, `current/end/total`, and `unanswered-questions warning` in the session log. This patch was reviewed against the supplied log and installed Browser Use API source. Its syntax was checked; automated tests and a live agent run were not performed for this change. Earlier validation results above predate this patch.
+
+## Drag bank recognition and unfinished-task protection
+
+The subsequent log showed two drag tool failures before any mouse operation, followed by the model clicking Next to bypass the activity. The custom tool's early rejection messages were not recorded in `session.log`. Read-only inspection of the matching exercise found a concrete selector mismatch: the bank is under `#bankContainer` / `.prMT_T2T__wordsBankWrapper`, and its inner `.dndZone` has an `undefined_N` ID. The old adapter searched only `.dndZone[id^="bank_"]`, so it found no source tiles and incorrectly included the bank among answer targets.
+
+The DOM adapter now identifies both observed bank layouts, returns fresh source/target selectors, excludes bank zones from targets, and separates row prompts from actual placed `.dnditem` tiles. The drag tool resolves those current selectors, checks for covered/clipped endpoints, and confirms an actual tile inside the destination after the physical drag. Every preflight rejection is logged with its reason; successful mouse dispatch, confirmed placement, and the site's task progress are reported separately.
+
+Next and lesson/step/question changes are blocked while a drag activity has empty targets or lacks the current task's Completed indicator. The guard retains positive completion evidence for the same activity and unchanged placements when the picker closes. A changed answer or an explicit incomplete indicator invalidates that evidence. Unknown layouts remain unresolved with a diagnostic; Check Answer alone cannot bypass this guard.
+
+This change uses the supplied failure log and a read-only inspection of the live matching DOM. Python and JavaScript syntax were checked. No automated tests or full agent run were performed for this patch.
+
+## Resuming with a different model
+
+The supplied early-stop log contained valid model actions, followed by repeated attempts to open Lesson 1 while Continue had resumed an unfinished drag activity in Lesson 4. The guard correctly rejected leaving that activity. However, rejected clicks entered the same stall counter as dispatched actions, and the model kept following an obsolete lesson-order plan. The run stopped at step 8 with `status=blocked`.
+
+Before each model step, the runtime now supplies the verified current unit/lesson/step and resume guidance. While an unfinished drag task or Test requires staying in place, it puts that current activity first in Browser Use's plan. The temporary priority is released once navigation is permitted. The assignment still covers the remaining non-speaking work; it does not require restarting at Lesson 1 or revisiting Completed lessons.
+
+Rejected navigation away from unfinished drag work triggers a fresh observation and a clear recovery instruction: the requested click was not executed, and the worker must finish the active task. These rejections do not count as dispatched mouse actions or technical tool failures. An independent six-rejection limit for unchanged activity/placements prevents endless model retries; opening a menu or selecting another blocked index does not reset it. The unfinished-task guard remains enforced. Other tool/API failures retain their existing limits.
+
+Look for `[RESUME] live activity`, `[RESUME] plan prioritizes`, and `[RECOVERY] unfinished-drag navigation rejected` in `session.log`. This change was reviewed against the failure log and installed Browser Use 0.13.10 planning/message-state code. Python syntax was checked; no automated tests, provider requests, or live agent run were performed for this patch.
+
+## Token usage and a second API
+
+See [TOKEN_BUDGET.md](TOKEN_BUDGET.md) for configuration examples. Current defaults keep 12 history items, omit extra example tool calls and space step starts by at least 10 seconds. Detailed current observations use Browser Use's one-time read-state channel instead of accumulating repeated full snapshots in history. Transcript/source caching and exercise guards remain active. Use `TOEIC_MIN_STEP_INTERVAL=20` for slower pacing, `0` to disable it, and inspect `[TOKENS]` / `[PACE]` logs. Pacing is not a hard TPM cap and does not restore exhausted daily quota.
+
+The existing independent fallback handles recognized rate-limit/provider failures without restarting the browser or task. The harness now reduces default primary SDK retries when fallback is configured, allows time for both sequential calls, and moves auxiliary extraction/compaction to the active fallback on the next step. Configure `LLM_FALLBACK_PROVIDER`, `LLM_FALLBACK_MODEL` and `LLM_FALLBACK_API_KEY` in your local `.env`; no fallback credential was added by this patch. Two Gemini keys in one project share rate limits.
+
+Python syntax was checked. No automated tests or live provider/browser runs were performed for this change.
+
+## Dropdown references and leaving the browser open
+
+The supplied step 66/67 log showed the model repeating `DDLOptions__selected_aid_` after an unknown/stale-blank rejection. The old adapter accepted only the outer `.prFITB__DDLOptionsW` ID and counted these rejected custom-tool arguments before dropdown resolution, so the run ended with the generic no-progress message. This demonstrates an interaction between the model's bad reference and brittle harness recovery; it does not establish that a different model is required.
+
+Dropdown observations now expose a canonical `id`, 1-based `number`, fresh rendered selector, actual visible descendant `aliases`, selected value and open options. `answer_dropdown` accepts the canonical ID or number. It can resolve an observed nested ID to its owner; a repeated alias requires a unique open owning dropdown or an explicit number. A nonexistent ID is never guessed from text similarity or merely from a matching option elsewhere. Ambiguous/stale requests return current dropdown details without a mouse click and without entering the physical-action repetition counter. Browser Use's existing bounded error handling still applies. `[DROPDOWN]` logs show resolution, preflight rejection and verified selection separately. Site completion checks remain separate from selection.
+
+The pinned Browser Use 0.13.10 local watchdog dispatches a browser-kill event for an owned local process on `BrowserStopEvent`, without checking the session's keep-alive flag. The old unconditional `browser.stop()` cleanup could therefore close the browser despite `keep_alive=True`. The relevant upstream code is [LocalBrowserWatchdog](https://github.com/browser-use/browser-use/blob/main/browser_use/browser/watchdogs/local_browser_watchdog.py); the installed pinned source was used for this diagnosis.
+
+The harness now launches its dedicated visible browser via detached `subprocess.Popen` with no asyncio subprocess pipes, then attaches Browser Use over loopback CDP with external process ownership. Cleanup releases the CDP connection and does not terminate that browser. The same policy applies to successful completion, blocked/error results, time limits and normal interruption. No additional LLM calls run after the worker stops. You can inspect the exact page or finish manually, then close the browser yourself. Browser/OS crashes or an external process manager forcibly killing the browser cannot be prevented by this policy.
+
+A new run can reconnect using the same dedicated profile's validated `DevToolsActivePort` endpoint. Only loopback and the matching browser endpoint are accepted. If that profile is still open but not attachable (including a browser launched by an older harness), the program reports a clear blocker and leaves it untouched; finish manual work and close that browser before restarting. It does not delete profile locks, kill other Chrome processes, or fall back to a temporary profile. Optional `TOEIC_BROWSER_EXECUTABLE` selects an installed Chrome/Chromium executable; otherwise the pinned package's existing executable discovery is reused.
+
+This patch was reviewed against the supplied log and installed library code. Python/JavaScript syntax was checked; no automated tests or live agent/browser run were performed. The exact failing live dropdown DOM has not been inspected for this patch, so unknown layouts still require a fresh observation. Existing `.env` credentials and browser profile contents were preserved.

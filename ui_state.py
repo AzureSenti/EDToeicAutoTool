@@ -14,8 +14,10 @@ def content_key(snapshot):
         "url": snapshot.get("url"), "lesson": site.get("lesson"),
         "step": site.get("step"), "question": site.get("question"),
         "questionText": site.get("questionText"), "dropdowns": site.get("dropdowns"),
-        "dropZones": site.get("dropZones"), "inputs": site.get("inputs"),
+        "dropZones": site.get("dropZones"), "bankTiles": site.get("bankTiles"),
+        "dragActivity": site.get("dragActivity"), "inputs": site.get("inputs"),
         "score": site.get("testScore"), "reminder": site.get("reminder"),
+        "testNavigation": site.get("testNavigation"), "incompleteSubmission": site.get("incompleteSubmission"),
         "transcript": site.get("transcript"),
         "unitTestPage": re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "<clock>",
                                json.dumps(site.get("unitTestPage"), sort_keys=True)),
@@ -32,6 +34,10 @@ async def settled_snapshot(page, settings, *, timeout=8, previous_snapshot=None)
         async with asyncio.timeout(max(0.01, deadline - time.monotonic())):
             snapshot = await inspect_page(page, settings)
         site = snapshot.get("site", {})
+        # An actionable warning must not be hidden by the underlying question's
+        # loading/stale-content checks. Recovery cancels it before navigation.
+        if site.get("incompleteSubmission"):
+            return snapshot
         key = content_key(snapshot)
         # A Test question is not ready while only the reused media panel exists.
         waiting_for_test = (site.get("learning") and "test" in site.get("step", "").lower()
@@ -55,21 +61,63 @@ async def settled_snapshot(page, settings, *, timeout=8, previous_snapshot=None)
     raise TimeoutError("The TOEIC screen has not settled")
 
 
+def resume_guidance(snapshot):
+    """Choose the starting point from the live UI, never lesson-number order."""
+    site = snapshot.get('site', {})
+    popup = site.get('unitTestPage') or {}
+    current = next((item for item in site.get('lessons', []) if item.get('current')), {})
+    location = ' / '.join(str(value) for value in (
+        site.get('unit') or popup.get('unit'), site.get('lesson') or popup.get('heading'),
+        site.get('step'), site.get('question') or popup.get('question')) if value)
+    if current.get('skill', '').casefold() == 'speaking':
+        mode, instruction = 'speaking', 'Skip Speaking and choose unfinished non-speaking work in the locked unit.'
+    elif site.get('incompleteSubmission'):
+        mode, instruction = 'test', 'Cancel the unanswered-questions warning and finish the active Test; do not confirm submission.'
+    elif site.get('testScore'):
+        mode, instruction = 'result', 'Inspect remaining lesson statuses after this Test result; do not restart completed lessons.'
+    elif (site.get('dragActivity') or {}).get('active'):
+        mode, instruction = 'drag', (
+            'Resume this CURRENT drag activity. Read dropZones.prompt and bankTiles, then use drag_and_drop. '
+            'Finish its required targets and confirm Completed before leaving. '
+            'Do not switch to Lesson 1 just because it is first in an old plan.')
+    elif popup.get('question') or (site.get('learning') and 'test' in site.get('step', '').casefold()):
+        mode, instruction = 'test', (
+            'Continue the active Test; if its introduction is shown, use the visible Start Test control. '
+            'Answer each visible question and then use advance_test. Do not restart the lesson order.')
+    elif site.get('learning'):
+        mode = 'lesson'
+        instruction = ('This lesson is marked Completed. Choose unfinished non-speaking work in the locked unit.'
+                       if current.get('status') == 'completed' else
+                       'Resume the current lesson and step. After finishing, audit the menu for remaining work. '
+                       'The assignment does not require starting again at Lesson 1.')
+    else:
+        mode, instruction = 'dashboard', 'After locking the current unit once, use its visible Continue/Resume control and inspect the activity it opens.'
+    return {'mode': mode, 'currentActivity': location, 'instruction': instruction}
+
+
 def observation(snapshot):
     """Do not pass full page text or account data to custom tool results."""
     site = snapshot.get("site", {})
     result = {k: site.get(k) for k in (
         "unit", "lesson", "step", "question", "questionText", "dropdowns",
-        "dropZones", "bankTiles", "inputs", "lessons", "unitTest", "unitTestPage", "testScore", "reminder", "transcript",
+        "dropZones", "bankTiles", "dragActivity", "inputs", "lessons", "unitTest", "unitTestPage", "testScore", "reminder", "transcript",
+        "testNavigation", "incompleteSubmission",
     )}
+    result['resumeGuidance'] = resume_guidance(snapshot)
     is_test = bool(site.get('unitTestPage')) or 'test' in site.get('step', '').casefold()
     result['interactionPolicy'] = (
-        'TEST: Select an answer, verify selection, then Next. After the last question Submit and wait for results. '
+        'TEST: Answer every visible question, verify selection, then call advance_test. '
+        'The tool chooses Next/Submit using the rendered current/total question count. '
+        'A visible Submit button does not mean this is the final question. Never infer the total from memory. '
+        'If the site warns that questions are unanswered, cancel the warning and finish them; never confirm Submit. '
         'No CHECK or transcript is expected here. For unavailable Listening use a guess only when the run authorizes it. '
         'Do not leave/restart the test because an answer is uncertain.' if is_test else
         'LESSON: For media, open the available Transcript/Text/Script control, read it fully and retain facts before Next. '
-        'Playback alone does not provide source comprehension. In Practice answer, CHECK when available, then Next.')
-    return json.dumps(result, ensure_ascii=False)
+        'Playback alone does not provide source comprehension. In Practice answer, CHECK when available, then Next. '
+        'For drag tasks, dropZones.items are entered tiles; display/prompt may be definitions in EMPTY targets. '
+        'After filling targets and checking, inspect the current task Completed indicator in the numbered picker. '
+        'A failed/ambiguous drag is unfinished work: never bypass it with Next or a lesson/step change.')
+    return json.dumps(result, ensure_ascii=False, separators=(',', ':'))
 
 
 async def visible_elements(page, selector):

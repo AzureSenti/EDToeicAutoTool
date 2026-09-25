@@ -7,12 +7,20 @@ RULES_PATH = Path(__file__).resolve().with_name("TOEIC_BROWSER_AGENT.md")
 TOEIC_TASK = """
 Complete the unfinished non-speaking work in the CURRENT TOEIC unit.
 Start from the live authenticated page; do not restart completed lessons.
+There is NO requirement to start at Lesson 1 or follow numeric lesson order.
+Continue may resume any lesson/step. Finish the active unfinished exercise first.
 
 1. Call inspect_toeic. Identify the unit already open, or the dashboard's
    current Continue carousel. Call lock_current_unit with that visible identity.
    Do not infer the current unit from an arbitrary card under All Units.
 2. Use the lesson and step menus to cover unfinished Explore, Practice and Test
    activities. Skip Speaking. Retain passage/transcript facts across questions.
+   After Continue, call inspect_toeic and read resumeGuidance plus lesson status.
+   If it resumes Lesson 4, work on Lesson 4; do not return to Lesson 1 solely
+   because your earlier plan listed it first. Revise the plan to fit the live UI.
+   A rejected navigation request was NOT clicked. If the guard reports an
+   unfinished drag task, use its bank/target observations to finish it. Do not
+   diagnose that rejection as a broken menu, retry its index, or bypass it.
 3. Inspect the question after every navigation. A changed number can precede
    the new content. Call inspect_toeic if the screen is incomplete or stale.
 4. Enter each Practice answer and confirm its UI state, then use Check Answer
@@ -24,6 +32,15 @@ Start from the live authenticated page; do not restart completed lessons.
    Read the surrounding sentence/category to map targets. Call drag_and_drop
    with source_description equal to the exact bank text and target_description
    equal to the target ID. Reobserve after each drop; bank positions change.
+   When duplicate text occurs, use source_id equal to the observed bank tile key.
+   dropZones.items lists entered tiles; prompt/display can contain a definition
+   even when the target is empty. Read prompt to map the matching rows.
+   A tool error is unfinished work, never permission to skip the activity.
+   Do not press Next or change lessons/steps to bypass a failed drag. Finish
+   every required target and use Check Answer when available. Inspect the
+   CURRENT task's Completed indicator; open the numbered picker if necessary.
+   A successful drag call or Check click alone is not completion. If the
+   adapter cannot resolve the layout, report its specific diagnostic.
 7. In Explore/Practice listening/video, call read_transcript(reason=...) to open
    See Text and retain the complete rendered source. Otherwise use available Transcript, Text,
    Script, Captions or Subtitles control and READ the complete visible text.
@@ -40,7 +57,17 @@ Start from the live authenticated page; do not restart completed lessons.
    Use Stay in this step and finish those activities during normal completion.
    If a genuine blocker prevents them, report it explicitly. Continue dismisses
    the reminder; it does not complete the missing work.
-10. Test has its own Start Test action. Answer every question, then Submit.
+10. Test has its own Start Test action. Answer every visible question and use
+    advance_test(reason=...) for navigation. It reads the displayed current/total
+    counter and uses Next until the final question, then Submit. Never infer the
+    total from memory, the passage, or how many questions you have answered.
+    Submit in the numbered picker (#learning__tasksNav_s) is also available
+    before the end; its presence is NOT permission to submit early.
+    If the site says "You haven't answered all the test questions", cancel/stay
+    and finish the missing work. Never confirm that warning with OK/Submit.
+    Python cancels a recognized warning and discards the pending action; inspect
+    the returned state and resume. At the last question, revisit missing items
+    through the question picker and close its overlay before answering.
     Wait for the result. Do not apply Practice's Check workflow inside Test.
     Test normally provides neither CHECK nor Transcript. Do not search for
     missing controls, leave the test, revisit Explore, or open menus repeatedly
@@ -84,11 +111,21 @@ TOEIC_SYSTEM_RULES = RULES_PATH.read_text(encoding="utf-8-sig") + """
 
 - Authentication is managed by login_to_toeic; credentials must never enter
   ordinary input actions, prompts, or browser recovery scripts.
-- Use inspect_toeic(reason=...), read_transcript(reason=...), lock_current_unit, answer_dropdown, and drag_and_drop as
+- Use inspect_toeic(reason=...), advance_test(reason=...), read_transcript(reason=...), lock_current_unit, answer_dropdown, and drag_and_drop as
   described by their tool schemas. Generic UI actions remain available for
   observed radio/checkbox controls, navigation, Play and transcript controls.
+- During an active Test, use advance_test after selecting answers. Generic
+  Next/Submit clicks are redirected through the same question-count guard.
+  A warning about unanswered questions requires cancellation and further work,
+  never confirmation. An unavailable counter is a reason to inspect the UI.
 - No arbitrary JavaScript, hidden answer extraction, storage access, or guessed
   URLs. The deterministic adapter inspects rendered UI only.
+- For answer_dropdown, use the latest dropdowns.id as blank_id or the displayed
+  dropdowns.number as blank_number (1-based in the current question). Do not
+  invent a wrapper ID from a selected-label ID. If a reference is rejected,
+  read the returned dropdown list and correct the argument; do not repeat the
+  same unknown ID or skip the unanswered blank. An already open menu can be
+  answered directly with its canonical blank reference and exact option text.
 - A guard rejection is a request to inspect or report a blocker, never to bypass
   the guard. Do not click an unidentified icon or use coordinate clicks.
 - Never click SeeAnswer or any answer-reveal control. CheckAnswer is distinct.

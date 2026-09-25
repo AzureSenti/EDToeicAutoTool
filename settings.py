@@ -1,11 +1,14 @@
 """Local configuration and credential-safe diagnostics (no browser imports)."""
 
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, quote_plus, urlsplit, urlunsplit
+
+from llm_config import ModelConfig, load_model_configs
 
 ROOT = Path(__file__).resolve().parent
 LOGIN_URL = (
@@ -33,12 +36,18 @@ class Settings:
     debug_artifacts: bool = False
     include_unit_test: bool = True
     transition_timeout: float = 90
+    max_history_items: int = 12
+    min_step_interval: float = 10
+    tool_examples: bool = False
+    browser_executable: str = ''
+    primary_llm: ModelConfig | None = field(default=None, repr=False)
+    fallback_llm: ModelConfig | None = field(default=None, repr=False)
     # This is a credential-release policy, NOT a browser navigation whitelist.
     credential_origins: tuple[str, ...] = ("https://edtoeic.engdis.com",)
 
     @classmethod
-    def from_env(cls):
-        names = ("TOEIC_USERNAME", "TOEIC_PASSWORD", "GOOGLE_API_KEY")
+    def from_env(cls, *, require_llm=True):
+        names = ("TOEIC_USERNAME", "TOEIC_PASSWORD")
         missing = [name for name in names if not os.environ.get(name)]
         if missing:
             raise ValueError("Missing environment variables: " + ", ".join(missing))
@@ -51,10 +60,13 @@ class Settings:
                 raise ValueError("TOEIC_CREDENTIAL_ORIGINS must contain exact HTTPS origins")
         if not origins:
             raise ValueError("At least one credential origin is required")
+        primary, fallback = load_model_configs() if require_llm else (None, None)
         settings = cls(
-            username=os.environ[names[0]], password=os.environ[names[1]], api_key=os.environ[names[2]],
-            model=os.getenv("GOOGLE_MODEL", "gemini-3.5-flash-lite"),
-            fallback_model=os.getenv("GOOGLE_FALLBACK_MODEL", "").strip() or None,
+            username=os.environ[names[0]], password=os.environ[names[1]],
+            api_key=primary.api_key if primary else "",
+            model=primary.model if primary else "gemini-3.5-flash-lite",
+            fallback_model=fallback.model if fallback else None,
+            primary_llm=primary, fallback_llm=fallback,
             login_timeout=float(os.getenv("TOEIC_LOGIN_TIMEOUT", "45")),
             max_logins=int(os.getenv("TOEIC_MAX_LOGINS", "3")),
             max_steps=int(os.getenv("TOEIC_MAX_STEPS", "600")),
@@ -66,13 +78,36 @@ class Settings:
             debug_artifacts=os.getenv("TOEIC_DEBUG_ARTIFACTS", "0") == "1",
             include_unit_test=os.getenv("TOEIC_INCLUDE_UNIT_TEST", "1") != "0",
             transition_timeout=float(os.getenv("TOEIC_TRANSITION_TIMEOUT", "90")),
+            max_history_items=int(os.getenv("TOEIC_MAX_HISTORY_ITEMS", "12")),
+            min_step_interval=float(os.getenv("TOEIC_MIN_STEP_INTERVAL", "10")),
+            tool_examples=os.getenv("TOEIC_TOOL_EXAMPLES", "0") == "1",
+            browser_executable=os.getenv('TOEIC_BROWSER_EXECUTABLE', '').strip(),
             credential_origins=origins,
         )
         if min(settings.login_timeout, settings.transition_timeout, settings.max_logins, settings.max_steps, settings.max_minutes) <= 0:
             raise ValueError("Timeouts and run limits must be positive")
         if settings.drag_mode not in {"actor", "smooth"}:
             raise ValueError("TOEIC_DRAG_MODE must be actor or smooth")
+        if settings.max_history_items < 6:
+            raise ValueError("TOEIC_MAX_HISTORY_ITEMS must be at least 6")
+        if not math.isfinite(settings.min_step_interval) or not 0 <= settings.min_step_interval <= 60:
+            raise ValueError("TOEIC_MIN_STEP_INTERVAL must be between 0 and 60 seconds")
+        if settings.browser_executable and not Path(settings.browser_executable).is_file():
+            raise ValueError('TOEIC_BROWSER_EXECUTABLE must point to an installed browser executable')
         return settings
+
+    def model_configs(self):
+        # Retain compatibility with existing Settings(user, password, key, ...) callers.
+        primary = self.primary_llm or ModelConfig("google", self.model, self.api_key)
+        fallback = self.fallback_llm
+        if fallback is None and self.primary_llm is None and self.fallback_model:
+            fallback = ModelConfig("google", self.fallback_model, self.api_key)
+        return primary, fallback
+
+    def secrets(self):
+        primary, fallback = self.model_configs()
+        return (self.username, self.password, self.api_key, primary.api_key,
+                fallback.api_key if fallback else "")
 
     def dom_options(self):
         return {"origins": list(self.credential_origins), "unitSelector": self.unit_selector,

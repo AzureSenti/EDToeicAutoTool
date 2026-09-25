@@ -5,14 +5,21 @@ import json
 import re
 
 from authentication import inspect_page
+from drag_state import clean_text, drag_context, leaves_drag_activity
+from dropdown_state import dropdown_context, resolve_dropdown, same_dropdown
+from quiz_navigation import advance_decision, navigation_intent, question_range
 from run_state import forbidden_control, same_unit, source_key, test_in_progress
-from ui_state import id_selector, observation, settled_snapshot, visible_elements
+from ui_state import content_key, id_selector, observation, settled_snapshot, visible_elements
 
 
 def control_description(node):
     attrs = node.attributes
     text = node.get_all_children_text(max_depth=4)
     semantic = " ".join([text] + [attrs.get(k, "") for k in ("aria-label", "title", "alt")]).strip()
+    # Input buttons put their visible caption in value, not a child text node.
+    # Do not include values from answer or credential fields here.
+    if attrs.get('type', '').lower() in {'button', 'submit', 'reset'}:
+        semantic = semantic or attrs.get('value', '').strip()
     metadata_parts = []
     def collect_metadata(item, depth=0):
         metadata_parts.extend(item.attributes.get(k, "") for k in
@@ -22,6 +29,23 @@ def control_description(node):
                 collect_metadata(child, depth + 1)
     collect_metadata(node)
     metadata = " ".join(metadata_parts)
+    # Clicking a nested arrow/span is still a click on this navigation control.
+    ancestor = node
+    for _ in range(5):
+        if ancestor is None:
+            break
+        if ancestor.attributes.get('id') in {'learning__nextItem', 'learning__tasksNav_s'}:
+            metadata += ' ' + ancestor.attributes['id']
+            semantic = semantic or ancestor.get_all_children_text(max_depth=4).strip()
+            break
+        ancestor_id = ancestor.attributes.get('id', '')
+        ancestor_classes = ancestor.attributes.get('class', '')
+        if (ancestor_id == 'learning__prevItem' or
+                re.search(r'\blearning__tasksNav_task\b|\blearning__dropDown(?:List_item|Li)\b', ancestor_classes)):
+            metadata += ' ' + ancestor_id + ' ' + ancestor_classes
+            semantic = semantic or ancestor.get_all_children_text(max_depth=4).strip()
+            break
+        ancestor = getattr(ancestor, 'parent_node', None)
     if attrs.get('id') == 'seeAll':
         semantic = 'See Text (lesson transcript)'
     # Home cards display a bare number beside a title. Their observed title ID
@@ -54,10 +78,65 @@ def control_description(node):
     return semantic, metadata, attrs.get("type", "")
 
 
+def navigation_identity(node):
+    """Use the clicked control/ancestors, never its unrelated menu descendants."""
+    for _ in range(8):
+        if node is None:
+            break
+        attrs = node.attributes
+        identity = attrs.get('id', '')
+        classes = attrs.get('class', '')
+        if (identity in {'learning__nextItem', 'learning__prevItem', 'learning__tasksNav_s', 'learning__tasksNav_pager_intro'}
+                or re.search(r'\blearning__tasksNav_task\b|\blearning__dropDown(?:List_item|Li)\b', classes)):
+            return identity + ' ' + classes
+        if identity in {'learning__tasksNav_pagerW', 'learning__tasksNav_pager', 'learning__tasksNav_tasksW'} or 'dropDownListTitleW' in identity:
+            return ''  # Opening a picker/menu is allowed for inspection.
+        node = getattr(node, 'parent_node', None)
+    return ''
+
+
+async def click_observed_control(browser, page, settings, snapshot, control):
+    """Resolve a fresh DOM node, including iframe nodes, then use a real click."""
+    from browser_use.browser.events import ClickElementEvent
+
+    summary = await browser.get_browser_state_summary(include_screenshot=False, cached=False)
+    selector_map = summary.dom_state.selector_map if summary.dom_state else {}
+    candidates = {}
+    expected_label = ' '.join(control.get('label', '').casefold().split())
+    for entry in selector_map.values():
+        node = entry
+        for _ in range(5):
+            if node is None:
+                break
+            attrs = node.attributes
+            tag = getattr(node, 'tag_name', '').lower()
+            caption = (attrs.get('value', '') if attrs.get('type', '').lower() in {'button', 'submit', 'reset'}
+                       else node.get_all_children_text(max_depth=4))
+            caption = caption or attrs.get('aria-label', '') or attrs.get('title', '')
+            same_id = not control.get('id') or attrs.get('id') == control['id']
+            # A known unique ID is checked again against rendered DOM below.
+            # Browser Use's children-text helper also includes hidden spans,
+            # unlike innerText, so do not require those two strings to agree.
+            same_caption = bool(control.get('id')) or ' '.join(caption.casefold().split()) == expected_label
+            if (same_id and tag == control.get('tag') and getattr(node, 'is_visible', None) is not False
+                    and same_caption
+                    and 'disabled' not in attrs and attrs.get('aria-disabled') != 'true'):
+                candidates[(str(node.session_id), node.backend_node_id)] = node
+            node = getattr(node, 'parent_node', None)
+    if len(candidates) != 1:
+        raise ValueError('The observed control is not uniquely available in the fresh DOM. Call inspect_toeic before retrying.')
+    fresh = await inspect_page(page, settings)
+    if content_key(fresh) != content_key(snapshot) or fresh.get('target_id') != snapshot.get('target_id'):
+        raise ValueError('The question or dialog changed before the click. Call inspect_toeic to read it again.')
+    node = next(iter(candidates.values()))
+    event = browser.event_bus.dispatch(ClickElementEvent(node=node))
+    await event
+    result = await event.event_result(raise_if_any=True, raise_if_none=False)
+    if isinstance(result, dict) and result.get('validation_error'):
+        raise ValueError('The browser rejected this navigation click. Inspect the current screen.')
+
+
 async def physical_drag(browser, page, source, target, mode="smooth"):
-    if mode == "actor":
-        await source.drag_to(target)
-        return
     for element in (source, target):
         await element.evaluate("() => this.scrollIntoView({block: 'nearest', inline: 'nearest'})")
     source_box, target_box = await source.get_bounding_box(), await target.get_bounding_box()
@@ -68,6 +147,16 @@ async def physical_drag(browser, page, source, target, mode="smooth"):
     viewport = json.loads(await page.evaluate("() => ({width: innerWidth, height: innerHeight})"))
     if not all(0 <= x < viewport["width"] and 0 <= y < viewport["height"] for x, y in (start, end)):
         raise ValueError("Scroll so both drag endpoints are visible before dragging")
+    for element, point in ((source, start), (target, end)):
+        hit = await element.evaluate("""(point) => {
+            const hit = this.ownerDocument.elementFromPoint(point[0], point[1]);
+            return !!hit && (hit === this || this.contains(hit));
+        }""", list(point))
+        if str(hit).casefold() != 'true':
+            raise ValueError('A drag endpoint is covered or clipped. Close the overlay or scroll the exercise before retrying')
+    if mode == "actor":
+        await source.drag_to(target)
+        return
     session_id = await page.session_id
     dispatch = browser.cdp_client.send.Input.dispatchMouseEvent
     # 0.13.10 Mouse.down/up send (0,0), and Mouse.move ignores steps. Use explicit CDP coordinates.
@@ -76,6 +165,7 @@ async def physical_drag(browser, page, source, target, mode="smooth"):
     try:
         await dispatch({"type": "mousePressed", "x": start[0], "y": start[1],
                         "button": "left", "buttons": 1, "clickCount": 1}, session_id=session_id)
+        await asyncio.sleep(0.12)
         for step in range(1, 21):
             fraction = step / 20
             last_x = start[0] + (end[0] - start[0]) * fraction
@@ -83,6 +173,7 @@ async def physical_drag(browser, page, source, target, mode="smooth"):
             await dispatch({"type": "mouseMoved", "x": last_x, "y": last_y,
                             "button": "left", "buttons": 1}, session_id=session_id)
             await asyncio.sleep(0.02)
+        await asyncio.sleep(0.12)
     finally:
         # Release even if movement is cancelled or the DOM disappears.
         await dispatch({"type": "mouseReleased", "x": last_x, "y": last_y,
@@ -97,10 +188,85 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
 
     def describe(snapshot):
         result = observation(snapshot)
+        if drag_context(snapshot):
+            problem = state.drag_progress_problem(snapshot)
+            result += '\nDrag task: ' + (problem or 'Entered tiles and the current task Completed indicator are confirmed; navigation is allowed.')
         source = state.source_text.get(source_key(snapshot))
         if source:
             result += '\nPreviously read source for this lesson:\n' + source
         return result
+
+    def observed_result(snapshot, note='Inspected the current rendered TOEIC state.', *, memory=None):
+        # Keep the complete current question/source available for the next
+        # decision, but do not accumulate old DOM/answer-bank copies in history.
+        site = snapshot.get('site', {})
+        location = ' / '.join(str(site.get(k) or '') for k in ('lesson', 'step', 'question'))
+        return ActionResult(extracted_content=note + '\n' + describe(snapshot),
+                            include_extracted_content_only_once=True,
+                            long_term_memory=(memory or note) + ' Current location: ' + location)
+
+    async def recover_incomplete_submission(browser, page, snapshot):
+        dialog = snapshot.get('site', {}).get('incompleteSubmission') or {}
+        cancel = dialog.get('cancel')
+        if not cancel:
+            return ActionResult(error='The site reports unanswered Test questions. Do not confirm Submit. '
+                'No unique Cancel/Stay control is identified; inspect the visible dialog.\n' + describe(snapshot))
+        logger.info('[TEST] unanswered-questions warning: cancelling through %s', cancel.get('id') or cancel['label'])
+        try:
+            async with asyncio.timeout(25):
+                await click_observed_control(browser, page, settings, snapshot, cancel)
+            updated = await tab_flow.observe(browser, previous_snapshot=snapshot, timeout=15)
+        except ValueError as exc:
+            return ActionResult(error=str(exc))
+        except Exception as exc:
+            logger.info('[TEST] cancellation outcome unconfirmed (%s)', type(exc).__name__)
+            return ActionResult(error='Cancellation was attempted but is not confirmed. Call inspect_toeic; never confirm the incomplete submission.')
+        state.observe(updated)
+        if updated.get('site', {}).get('incompleteSubmission'):
+            return ActionResult(error='The unanswered-questions warning is still visible. Inspect its Cancel/Stay control; do not click OK/Submit.')
+        return observed_result(updated, 'Cancelled premature submission. The requested action was discarded. '
+            'Resume answering: use Next while current < total. If already at the last question, open the question picker '
+            'and revisit missing questions. Close its overlay before answering. An entered selection does not prove it was saved.',
+            memory='An incomplete-Test submission was cancelled. Finish missing questions; never confirm that warning.')
+
+    async def advance_current_test(browser):
+        page = await browser.get_current_page()
+        snapshot = await settled_snapshot(page, settings)
+        state.observe(snapshot)
+        if state.status != 'running':
+            return terminal()
+        if snapshot.get('site', {}).get('incompleteSubmission'):
+            return await recover_incomplete_submission(browser, page, snapshot)
+        if not test_in_progress(snapshot):
+            return ActionResult(error='No active Test question is confirmed. Inspect the screen; a result page must not advance to another lesson automatically.')
+        kind, problem = advance_decision(snapshot)
+        problem = problem or state.admit('advance_test', {}, snapshot)
+        if problem:
+            return ActionResult(error=problem, extracted_content=describe(snapshot),
+                                include_extracted_content_only_once=True)
+        controls = [c for c in (snapshot['site'].get('testNavigation') or {}).get('controls', []) if c.get('kind') == kind]
+        # Prefer the normal bottom Next/Submit over the numbered picker toolbar.
+        preferred = [c for c in controls if c.get('id') == 'learning__nextItem']
+        controls = preferred or controls
+        if len(controls) != 1:
+            return ActionResult(error=f'No unique visible {kind.title()} control is confirmed. Inspect or close the question picker overlay; do not guess a different button.')
+        if state.track_action('advance_test', {'kind': kind}, snapshot, kind):
+            return terminal()
+        logger.info('[TEST] current/end/total=%s; navigation=%s; control=%s', question_range(snapshot), kind, controls[0].get('id') or controls[0]['label'])
+        try:
+            async with asyncio.timeout(25):
+                await click_observed_control(browser, page, settings, snapshot, controls[0])
+            updated = await tab_flow.observe(browser, previous_snapshot=snapshot, timeout=15)
+        except ValueError as exc:
+            return ActionResult(error=str(exc))
+        except Exception as exc:
+            logger.info('[TEST] navigation outcome unconfirmed (%s)', type(exc).__name__)
+            return ActionResult(extracted_content='The navigation outcome is unconfirmed. Call inspect_toeic before another Next/Submit; never repeat the click blindly.')
+        if updated.get('site', {}).get('incompleteSubmission'):
+            return await recover_incomplete_submission(browser, await browser.get_current_page(), updated)
+        state.observe(updated)
+        return terminal() if state.status != 'running' else observed_result(
+            updated, f'Used {kind.title()} based on the rendered question count.')
 
     class GuardedTools(Tools):
         async def act(self, action, browser_session, **kwargs):
@@ -113,7 +279,7 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                     # The previous click may have succeeded despite a tool timeout.
                     updated = await tab_flow.observe(browser_session)
                     state.observe(updated)
-                    return ActionResult(extracted_content="Unit Test tab recovered. Inspect it before the next action.\n" + describe(updated))
+                    return observed_result(updated, 'Unit Test tab recovered. Inspect it before the next action.')
                 page = await browser_session.get_current_page()
                 if page is None:
                     return ActionResult(error="No focused page; inspect the existing browser tabs")
@@ -122,7 +288,11 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                 state.observe(snapshot)
                 if state.status != "running":
                     return terminal()
-                label, metadata, control_type = "", "", ""
+                # Recover before reading a stale model index or counting retries.
+                # In particular, discard a requested btnOk/Submit click here.
+                if snapshot.get('site', {}).get('incompleteSubmission') and not snapshot.get('login') and not snapshot.get('conflict'):
+                    return await recover_incomplete_submission(browser_session, page, snapshot)
+                label, metadata, control_type, nav_identity = "", "", "", ""
                 if name in {"click", "input", "select_dropdown"}:
                     if params.get("index") is None:
                         return ActionResult(error="Coordinate clicks are disabled; identify the control from current DOM metadata")
@@ -130,15 +300,49 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                     if node is None:
                         return ActionResult(error="Element is stale. Observe the page again")
                     label, metadata, control_type = control_description(node)
-                if state.track_action(name, params, snapshot, label or metadata):
-                    return terminal()
-                blocked = forbidden_control(metadata) or state.admit(name, params, snapshot, label, control_type)
+                    nav_identity = navigation_identity(node)
+                if (name == 'click' and test_in_progress(snapshot)
+                        and navigation_intent(label, metadata) and not forbidden_control(metadata)):
+                    # A premature Submit proposal becomes the correct Next action
+                    # after rechecking the count and current answer, not an error loop.
+                    logger.info('[TEST] model navigation proposal=%s; delegating to question-count guard', label or metadata)
+                    return await advance_current_test(browser_session)
+                blocked = forbidden_control(metadata) or state.admit(name, params, snapshot, label, control_type, nav_identity)
                 if not blocked and test_in_progress(snapshot) and name == 'click' and re.search(
                         r'learning__dropDown(?:Li|ListTitleW|List_item)|sitemenu__', metadata):
                     blocked = 'Finish the active Test using Next/Submit; do not exit through the lesson/step menu'
                 if blocked:
                     logger.info("[GUARD] action=%s blocked: %s", name, blocked)
+                    if (snapshot.get('authenticated') and state.unit and not test_in_progress(snapshot)
+                            and not forbidden_control(metadata) and not forbidden_control(label)
+                            and leaves_drag_activity(name, label, nav_identity) and state.drag_progress_problem(snapshot)):
+                        # The guard did its job; this is not a failed UI click.
+                        # Give the model an actual recovery observation and a
+                        # corrected immediate goal instead of repeating a terse error.
+                        updated = await tab_flow.observe(browser_session, timeout=15)
+                        state.observe(updated)
+                        if state.status != 'running':
+                            return terminal()
+                        if drag_context(updated) == drag_context(snapshot) and state.drag_progress_problem(updated):
+                            attempts = state.recover_drag_navigation(updated)
+                            logger.info('[RECOVERY] unfinished-drag navigation rejected=%s/6; current=%s / %s',
+                                        attempts, updated['site'].get('lesson'), updated['site'].get('step'))
+                            if state.status != 'running':
+                                return terminal()
+                        note = ('The requested navigation was NOT executed. This is an unfinished-task guard, '
+                                'not a broken menu or click. Discard the plan to restart at Lesson 1. '
+                                'Resume the CURRENT activity shown below, complete it, then audit remaining lessons. '
+                                'Keep completed lessons and Speaking excluded.\n' + describe(updated))
+                        return ActionResult(extracted_content=note, include_extracted_content_only_once=True,
+                            long_term_memory='Navigation was rejected because the current drag activity is unfinished. '
+                                'Resume ' + updated.get('site', {}).get('lesson', '') + ' / '
+                                + updated.get('site', {}).get('step', '') + '; do not restart at Lesson 1.',
+                            metadata={'guard_rejected': True, 'recovery': 'resume_current_activity'})
                     return ActionResult(error=blocked)
+                # Only admitted actions enter the physical-action stall counter.
+                # Rejected navigation has the independent bounded recovery above.
+                if name not in {'advance_test', 'answer_dropdown'} and state.track_action(name, params, snapshot, label or metadata):
+                    return terminal()
                 if name == "switch":
                     target_id = await browser_session.get_target_id_from_tab_id(params["tab_id"])
                     candidates = await auth.scan(browser_session)
@@ -167,6 +371,9 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                         state.observe(updated)
                         if state.status != "running":
                             return terminal()
+                        result.include_extracted_content_only_once = True
+                        if not result.long_term_memory:
+                            result.long_term_memory = 'Executed ' + name + '; observed the resulting TOEIC state. Completion still requires UI evidence.'
                         result.extracted_content = ((result.extracted_content or "") +
                             "\nRendered TOEIC state after action:\n" + describe(updated))
                     except Exception as exc:
@@ -224,7 +431,13 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
         state.observe(snapshot)
         if state.status != "running":
             return terminal()
-        return ActionResult(extracted_content=describe(snapshot))
+        return observed_result(snapshot)
+
+    @tools.action(description="Advance the active Test after answering every visible question. Reads the rendered current/total count, chooses Next until the last question, then Submit. Cancels an unanswered-questions warning. Give a non-empty reason; never choose Submit from memory.")
+    async def advance_test(reason: str, browser_session: BrowserSession) -> ActionResult:
+        if not reason.strip():
+            return ActionResult(error='Give a non-empty reason for advancing the Test')
+        return await advance_current_test(browser_session)
 
     @tools.action(description="Open the observed See Text transcript control in Explore/Practice and read its rendered source text. Give a reason. This never opens See Answer and is not used inside Test. The source is retained for later questions in this lesson.")
     async def read_transcript(reason: str, browser_session: BrowserSession) -> ActionResult:
@@ -251,7 +464,9 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
         state.source_text[source_key(snapshot)] = text
         logger.info('[SOURCE] lesson=%s; transcript read; characters=%s', site.get('lesson'), len(text))
         return ActionResult(extracted_content='Read and retain the complete source before answering:\n' + text,
-                            long_term_memory='Source for ' + site.get('lesson', '') + ':\n' + text)
+                            include_extracted_content_only_once=True,
+                            long_term_memory='Read the complete source for ' + site.get('lesson', '') +
+                                '. The runtime retains it and reattaches it to lesson observations; inspect_toeic retrieves it again.')
 
     @tools.action(description="Return to the original lesson tab after the Unit Test result. Give a reason. This does not close, submit, restart, or mark the test completed. Inspect the lesson menu for actual completion.")
     async def return_to_lesson(reason: str, browser_session: BrowserSession) -> ActionResult:
@@ -262,52 +477,103 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
         except (ValueError, TimeoutError) as exc:
             return ActionResult(error=str(exc))
         state.observe(snapshot)
-        return terminal() if state.status != "running" else ActionResult(extracted_content=observation(snapshot))
+        return terminal() if state.status != "running" else observed_result(snapshot, 'Returned to the lesson tab; inspect actual saved completion.')
 
-    @tools.action(description="Open a TOEIC custom dropdown by its observed blank_id. Leave option_text empty to read choices. Then call again with the exact visible option_text; selection is scoped to that blank and verified.")
-    async def answer_dropdown(blank_id: str, browser_session: BrowserSession, option_text: str = "") -> ActionResult:
+    @tools.action(description="Answer one TOEIC dropdown. Use blank_id from the latest dropdowns.id, or blank_number from dropdowns.number (1-based in the CURRENT question). Leave option_text empty to open/read choices; otherwise supply the exact visible option. Known nested IDs are resolved only when unambiguous. Never repeat an unknown ID; use the returned current blank identifiers.")
+    async def answer_dropdown(browser_session: BrowserSession, blank_id: str = "", option_text: str = "",
+                              blank_number: int = 0) -> ActionResult:
         page = await browser_session.get_current_page()
         snapshot = await settled_snapshot(page, settings)
-        blank = next((x for x in snapshot.get("site", {}).get("dropdowns", []) if x["id"] == blank_id), None)
-        if not blank:
-            return ActionResult(error="Unknown or stale blank_id. Call inspect_toeic for the current blanks.")
+        state.observe(snapshot)
+        if state.status != 'running':
+            return terminal()
+
+        def failure(message, current):
+            logger.warning('[DROPDOWN] rejected id=%s number=%s: %s; current_ids=%s',
+                           blank_id, blank_number, message,
+                           [(item.get('number'), item.get('id')) for item in current.get('site', {}).get('dropdowns', [])])
+            return ActionResult(error=message, extracted_content=describe(current),
+                                include_extracted_content_only_once=True)
+
+        problem = state.admit('answer_dropdown', {}, snapshot)
+        blank, reference_problem = resolve_dropdown(snapshot, blank_id, blank_number, option_text)
+        if problem or reference_problem:
+            return failure(problem or reference_problem, snapshot)
+        if blank.get('frame'):
+            return failure('The dropdown is inside an unsupported iframe. No click was made.', snapshot)
+        context = dropdown_context(snapshot)
+        logger.info('[DROPDOWN] requested=%s/%s resolved=%s number=%s open=%s',
+                    blank_id, blank_number, blank['id'], blank.get('number'), blank.get('open'))
         if blank.get("correct"):
-            return ActionResult(extracted_content="This blank already has correct feedback; leave it unchanged.")
+            return observed_result(snapshot, 'This blank already has correct feedback; leave it unchanged.')
         if option_text and blank.get("selected") == option_text:
-            return ActionResult(extracted_content="The requested option is already selected; no click was made.")
-        selector = id_selector(blank_id)
+            return observed_result(snapshot, 'The requested option is already selected; no click was made. Inspect task completion separately.')
+        selector = blank.get('selector')
+        if not selector:
+            return failure('A fresh selector for this blank is unavailable. No click was made.', snapshot)
+        tracked = False
+
+        def track_attempt(current):
+            # Invalid aliases are recoverable argument errors, not failed mouse
+            # actions. Only resolved, dispatchable requests enter this counter.
+            return state.track_action('answer_dropdown',
+                {'blank_id': blank['id'], 'option_text': option_text}, current, 'dropdown ' + blank['id'])
+
         if not blank.get("options"):
-            controls = await visible_elements(page, selector)
+            controls = await visible_elements(page, selector + ' .DDLOptions__selected')
+            if not controls:
+                controls = await visible_elements(page, selector)
             if len(controls) != 1:
-                return ActionResult(error="Dropdown is not uniquely visible; inspect the page.")
+                return failure('Dropdown is not uniquely visible; no click was made.', snapshot)
+            if track_attempt(snapshot):
+                return terminal()
+            tracked = True
             await controls[0].click()
             snapshot = await settled_snapshot(page, settings)
-            blank = next((x for x in snapshot.get("site", {}).get("dropdowns", []) if x["id"] == blank_id), {})
+            refreshed = same_dropdown(snapshot, blank, context)
+            if not refreshed:
+                return failure('The question or dropdown changed while opening. Inspect the current blanks before selecting.', snapshot)
+            blank = refreshed
         choices = blank.get("options", [])
         if not option_text:
-            return ActionResult(extracted_content=json.dumps({"blank_id": blank_id, "options": choices}))
+            if not choices:
+                return failure('The dropdown click was dispatched but no choices are visible. Inspect overlays before retrying.', snapshot)
+            return observed_result(snapshot, 'Opened dropdown ' + blank['id'] + '; choose an exact visible option.',
+                                   memory='Opened dropdown ' + blank['id'] + ' (number ' + str(blank.get('number')) + ').')
         if option_text not in choices:
-            return ActionResult(error="The requested text is not a visible option in this blank: " + json.dumps(choices))
+            return failure('The requested text is not a visible option in this blank: ' + json.dumps(choices), snapshot)
         matching = []
         for element in await visible_elements(page, selector + " .DDLOptions__listItem"):
             if " ".join((await element.evaluate("() => this.innerText.trim()")).split()) == option_text:
                 matching.append(element)
         if len(matching) != 1:
-            return ActionResult(error="The option is not unique inside the open dropdown.")
+            return failure('The option is not unique inside the open dropdown. No option click was made.', snapshot)
+        if not tracked and track_attempt(snapshot):
+            return terminal()
         await matching[0].click()
         updated = await settled_snapshot(page, settings)
-        selected = next((x for x in updated.get("site", {}).get("dropdowns", []) if x["id"] == blank_id), {})
-        if selected.get("selected") != option_text:
-            return ActionResult(error="The click was dispatched but the chosen value is unconfirmed. Inspect before retrying.")
-        return ActionResult(extracted_content=observation(updated))
+        selected = same_dropdown(updated, blank, context)
+        if not selected or selected.get('selected') != option_text:
+            return failure('The click was dispatched but the chosen value is unconfirmed. Inspect before retrying.', updated)
+        state.observe(updated)
+        logger.info('[DROPDOWN] selection confirmed number=%s id=%s value=%s', blank.get('number'), blank['id'], option_text)
+        return terminal() if state.status != 'running' else observed_result(updated,
+            'Dropdown selection confirmed. Inspect task completion separately.',
+            memory='Selected ' + option_text + ' in dropdown ' + blank['id'] + '; rendered selection confirmed.')
 
-    @tools.action(description="Drag one TOEIC answer. source_description must be the exact visible bank text; target_description must be a drop-zone ID returned by inspect_toeic. Placement is verified from the target text.")
-    async def drag_and_drop(source_description: str, target_description: str, browser_session: BrowserSession) -> ActionResult:
+    @tools.action(description="Drag one TOEIC answer using fresh bankTiles/dropZones from inspect_toeic. source_description is visible bank text; target_description is its target ID (or observed selector if IDs repeat). For duplicate bank text, also give source_id equal to the observed bank tile key. Verifies an actual tile inside the target; task completion is checked separately. Never skip a failed drag.")
+    async def drag_and_drop(source_description: str, target_description: str, browser_session: BrowserSession,
+                            source_id: str = '') -> ActionResult:
+        def failure(message, snapshot=None):
+            logger.warning('[DRAG] failed: %s', message)
+            return ActionResult(error=message + ' This task remains unfinished; do not click Next to bypass it.',
+                extracted_content=describe(snapshot) if snapshot else None, include_extracted_content_only_once=True)
+
         if not source_description.strip() or not target_description.strip():
-            return ActionResult(error="Source and target descriptions must be non-empty")
+            return failure('Source and target descriptions must be non-empty')
         for description in (source_description, target_description):
             if forbidden_control(description):
-                return ActionResult(error="Forbidden drag source or destination")
+                return failure('Forbidden drag source or destination')
         page = await browser_session.get_current_page()
         try:
             current = await settled_snapshot(page, settings)
@@ -316,35 +582,66 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                 return terminal()
             problem = state.admit("drag_and_drop", {}, current)
             if problem:
-                return ActionResult(error=problem)
-            zone = next((x for x in current.get("site", {}).get("dropZones", [])
-                         if x["id"] == target_description), None)
-            if zone is None:
-                return ActionResult(error="Unknown drop-zone ID. Call inspect_toeic and use an observed ID.")
-            if zone["text"] == source_description:
-                return ActionResult(extracted_content="The requested answer is already in the target; no drag was made.")
-            if zone["text"]:
-                return ActionResult(error="The target is occupied. Inspect or clear the current response before replacing it.")
-            sources = []
-            for element in await visible_elements(page, '#rightDiv .dndZone[id^="bank_"] .dnditem'):
-                if " ".join((await element.evaluate("() => this.innerText.trim()")).split()) == source_description:
-                    sources.append(element)
-            targets = await visible_elements(page, '#rightDiv .dndZone' + id_selector(target_description))
+                return failure(problem, current)
+            site = current.get('site', {})
+            zones, bank = site.get('dropZones', []), site.get('bankTiles', [])
+            requested = clean_text(source_description).casefold()
+            selected_zones = [zone for zone in zones if target_description in {zone.get('id'), zone.get('selector')}]
+            matching_tiles = [tile for tile in bank if clean_text(tile.get('text', '')).casefold() == requested
+                              and (not source_id or source_id == tile.get('key'))]
+            logger.info('[DRAG] preflight target=%s; targets=%s; bank_tiles=%s; target_matches=%s; source_matches=%s',
+                        target_description, len(zones), len(bank), len(selected_zones), len(matching_tiles))
+            if len(selected_zones) != 1:
+                return failure('The target ID is missing or repeated. Use a unique target ID or its freshly observed selector.', current)
+            zone = selected_zones[0]
+            if any(clean_text(item.get('text', '')).casefold() == requested for item in zone.get('items', [])):
+                return observed_result(current, 'The requested tile is already in this target. No drag was made. '
+                    'Placement alone does not establish task completion.')
+            if zone.get('items'):
+                return failure('The target already contains an answer tile. Inspect or return to editing before replacing it.', current)
+            if len(matching_tiles) != 1:
+                return failure('The source text is missing or duplicated in the visible bank. Read bankTiles; for duplicate text supply its source_id/key.', current)
+            if (site.get('dragActivity') or {}).get('frame'):
+                return failure('This drag exercise is inside an iframe unsupported by the physical-drag adapter.', current)
+            tile = matching_tiles[0]
+            if not tile.get('selector') or not zone.get('selector'):
+                return failure('Fresh rendered source/target selectors are unavailable. Call inspect_toeic.', current)
+            sources = await visible_elements(page, tile['selector'])
+            targets = await visible_elements(page, zone['selector'])
             if len(sources) != 1 or len(targets) != 1:
-                return ActionResult(error="Source text or target is ambiguous/unavailable. Inspect the fresh answer bank.")
+                return failure('The source or target changed after inspection. Read the fresh answer bank.', current)
             source, target = sources[0], targets[0]
+            # Selectors are derived from the current DOM and can change when the
+            # bank reorders. Recheck both identity and occupancy before pressing.
+            source_text = clean_text(await source.evaluate('() => this.innerText.trim()')).casefold()
+            target_id = await target.evaluate('() => this.id')
+            occupied = await target.evaluate("() => !!this.querySelector('.dnditem')")
+            if source_text != requested or target_id != zone['id'] or str(occupied).casefold() == 'true':
+                return failure('Source text or target contents changed before the drag. Inspect again.', current)
             await physical_drag(browser_session, page, source, target, settings.drag_mode)
             logger.info("[DRAG] operation executed (mode=%s)", settings.drag_mode)
             updated = await settled_snapshot(page, settings)
-            placed = next((x for x in updated.get("site", {}).get("dropZones", [])
-                           if x["id"] == target_description), {})
-            confirmed = placed.get("text") == source_description
-            logger.info("[DRAG] target placement confirmed=%s", confirmed)
+            if drag_context(updated) != drag_context(current):
+                return failure('The active question changed during the drag; placement is unconfirmed.', updated)
+            placed_zones = [item for item in updated.get('site', {}).get('dropZones', [])
+                            if item.get('selector') == zone['selector'] and item.get('id') == zone['id']]
+            confirmed = len(placed_zones) == 1 and any(
+                clean_text(item.get('text', '')).casefold() == requested for item in placed_zones[0].get('items', []))
+            state.observe(updated)
+            activity = updated.get('site', {}).get('dragActivity') or {}
+            logger.info('[DRAG] tile_placement=%s; filled_targets=%s/%s; bank_remaining=%s; task_progress=%s',
+                        confirmed, activity.get('filledTargets'), activity.get('totalTargets'),
+                        len(updated.get('site', {}).get('bankTiles', [])), activity.get('taskProgress'))
             if not confirmed:
-                return ActionResult(error="Drag dispatched, but the target does not contain the requested text. Inspect before another attempt.")
-            return ActionResult(extracted_content="Placement confirmed. Re-read positions before the next drag.\n" + observation(updated))
+                return failure('The drag was dispatched, but no matching answer tile is confirmed inside the requested target. Inspect overlays/editing state before retrying.', updated)
+            return observed_result(updated, 'Answer tile placement confirmed. Re-read the bank before the next drag. '
+                'Finish the remaining targets and confirm the current task Completed indicator before Next.',
+                memory='Placed ' + source_description + ' in ' + target_description +
+                    '; target tile confirmed. Overall task completion still requires its Completed indicator.')
+        except ValueError as exc:
+            return failure(str(exc))
         except Exception as exc:
             logger.warning("[DRAG] interrupted (%s)", type(exc).__name__)
-            return ActionResult(error="Drag was interrupted. Inspect placement before attempting another drag")
+            return failure('Drag was interrupted (' + type(exc).__name__ + '). Inspect placement before another attempt')
 
     return tools

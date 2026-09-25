@@ -184,20 +184,76 @@ function(mode, options, secrets) {
         const r = el.getBoundingClientRect(), win = el.ownerDocument.defaultView;
         return r.bottom > 0 && r.right > 0 && r.top < win.innerHeight && r.left < win.innerWidth;
     };
-    const dropdowns = right ? [...right.querySelectorAll('.prFITB__DDLOptionsW')].filter(visible).map(el => ({
-        id: el.id, selected: el.querySelector('.DDLOptions__selected') ? label(el.querySelector('.DDLOptions__selected')) : '',
-        display: label(el), correct: el.classList.contains('prFITB__DDLOptionsW--correct'),
-        options: [...el.querySelectorAll('.DDLOptions__listItem')].filter(onScreen).map(label),
-    })) : [];
-    const dropZones = right ? [...right.querySelectorAll('.dndZone')].filter(visible)
-        .filter(el => !el.id.startsWith('bank_')).map(el => ({id: el.id, text: label(el)})) : [];
-    const bankTiles = right ? [...right.querySelectorAll('.dndZone[id^="bank_"] .dnditem')]
-        .filter(visible).map(el => ({text: label(el)})) : [];
+    // Derived from the current rendered structure; no attributes are injected.
+    const renderedSelector = el => {
+        const parts = [];
+        for (let node = el; node && node !== right; node = node.parentElement) {
+            const siblings = [...node.parentElement.children].filter(other => other.tagName === node.tagName);
+            parts.unshift(node.tagName.toLowerCase() + ':nth-of-type(' + (siblings.indexOf(node) + 1) + ')');
+        }
+        return '#rightDiv > ' + parts.join(' > ');
+    };
+    const dropdownNodes = right ? [...right.querySelectorAll('.prFITB__DDLOptionsW')].filter(visible) : [];
+    const dropdowns = dropdownNodes.map((el, index) => {
+        const selected = el.querySelector('.DDLOptions__selected');
+        const choices = [...el.querySelectorAll('.DDLOptions__listItem')].filter(onScreen).map(label);
+        return {
+            // Missing/duplicate DOM IDs cannot identify a blank. The local key
+            // and 1-based number refer only to this observed question.
+            id: el.id && dropdownNodes.filter(other => other.id === el.id).length === 1 ? el.id : `dropdown:${index + 1}`,
+            domId: el.id || '', number: index + 1, selector: renderedSelector(el),
+            aliases: [...new Set([el, ...el.querySelectorAll('[id]')].filter(visible)
+                .map(node => node.id).filter(Boolean))],
+            selected: selected ? label(selected) : '', display: label(el),
+            correct: el.classList.contains('prFITB__DDLOptionsW--correct'),
+            options: choices, open: choices.length > 0, frame: right.ownerDocument !== document,
+        };
+    });
+    // A drop zone can contain its definition/heading before any answer is placed.
+    // Only rendered answer tiles establish occupancy, not the container's text.
+    const tilesIn = container => [...container.querySelectorAll('.dnditem')].filter(visible)
+        .filter(el => !el.querySelector('.dnditem') && !el.closest('.ui-draggable-dragging'));
+    const bankAncestor = el => el.closest('#bankContainer,.prMT_T2T__wordsBankWrapper,[id^="bank_"]');
+    const zoneNodes = right ? [...right.querySelectorAll('.dndZone')].filter(visible)
+        .filter(el => !bankAncestor(el) && !el.querySelector('.dndZone')) : [];
+    // Generate a selector from the CURRENT rendered structure, without adding
+    // attributes to the page or assuming that all bank wrappers are .dndZone.
+    const dragSelector = renderedSelector;
+    const staticDragText = container => {
+        const walker = container.ownerDocument.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+        const parts = []; let node;
+        while ((node = walker.nextNode())) {
+            const el = node.parentElement;
+            if (el && visible(el) && !el.closest('.dnditem') && !/^(SCRIPT|STYLE|NOSCRIPT)$/.test(el.tagName)) {
+                const value = node.textContent.trim();
+                if (value) parts.push(value);
+            }
+        }
+        return parts.join(' ').replace(/\s+/g, ' ').trim();
+    };
+    const dropZones = zoneNodes.map(el => {
+        const items = tilesIn(el).map(tile => ({id: tile.id || '', text: label(tile)}));
+        const rowPrompt = el.closest('.prMT_T2T__answersRow')?.querySelector('.prMT_T2T__answersText');
+        return {id: el.id, selector: dragSelector(el), prompt: rowPrompt && visible(rowPrompt) ? label(rowPrompt) : staticDragText(el), display: label(el),
+            text: items.map(item => item.text).join(' '), items, filled: items.length > 0};
+    });
+    const bankTiles = right ? tilesIn(right).filter(el => bankAncestor(el) ||
+        !zoneNodes.some(zone => zone.contains(el))).map(el => ({id: el.id || '', text: label(el),
+            selector: dragSelector(el), key: el.id || dragSelector(el)})) : [];
     const inputs = right ? [...right.querySelectorAll('input,textarea')].filter(visible)
-        .filter(el => el.type !== 'password').map(el => ({id: el.id, type: el.type,
+        .filter(el => el.type !== 'password').map(el => ({id: el.id, name: el.name, type: el.type,
             value: el.value, checked: !!el.checked, disabled: !!el.disabled})) : [];
     const questionNumber = shown.filter(el => el.children.length === 0).map(label)
         .find(t => /^\d+\s*\/\s*\d+$/.test(t)) || '';
+    const currentTasks = matches('#learning__tasksNav_pager .learning__tasksNav_task--current');
+    const currentTask = currentTasks.length === 1 ? currentTasks[0] : null;
+    const dragActivity = dropZones.length || bankTiles.length ? {
+        active: true, prompt: right ? staticDragText(right) : '',
+        taskProgress: currentTask ? (currentTask.classList.contains('learning__tasksNav_task--done') ? 'completed' : 'incomplete') : 'unknown',
+        taskLabel: currentTask ? label(currentTask) : '',
+        filledTargets: dropZones.filter(zone => zone.filled).length, totalTargets: dropZones.length,
+        frame: right?.ownerDocument !== document,
+    } : null;
     const reminder = shown.find(el => el.id === 'btnCancel' && /stay in this step/i.test(label(el)));
     const reminderText = reminder ? reminder.ownerDocument.body.innerText.trim() : '';
     const notification = location.origin === 'https://ednotificationcenter2.engdis.com' &&
@@ -217,18 +273,67 @@ function(mode, options, secrets) {
         welcome: /Welcome to the Unit Test/i.test(text),
         text: testWrapper.innerText.trim(),
         question: testQuestion ? testQuestion[1] : '',
+        questionEnd: testQuestion ? Number(testQuestion[2] || testQuestion[1]) : null,
+        questionTotal: testQuestion ? Number(testQuestion[3]) : null,
         answerPanels: testPanels.map(el => el.id),
         answers: testPanels.map(el => ({id: el.id, selected: [...el.querySelectorAll('input')]
             .filter(visible).map(input => ({type: input.type, checked: !!input.checked}))})),
         questionReady: !testQuestion || testPanels.some(el => el.id === `q${Number(testQuestion[1])}`),
     } : null;
     if (unitTestPage && !options.unitSelector) units = [unitTestPage.unit];
+    const isTest = !!(unitTestPage?.question || (hasLearningShell && /test/i.test(stepTitle) && !resultText));
+    const describeControl = el => ({id: el.id || '', label: label(el), tag: el.tagName.toLowerCase(),
+        type: el.getAttribute('type') || ''});
+    const enabled = el => !el.disabled && el.getAttribute('aria-disabled') !== 'true' &&
+        !/(?:^|\s)\S*--disabled(?:\s|$)/.test(el.className?.baseVal ?? el.className ?? '');
+    // Submit in the numbered navigation is available before the final question.
+    // Its presence is never evidence that all questions have been answered.
+    const lessonCounter = questionNumber.match(/^(\d+)\s*\/\s*(\d+)$/);
+    const pagerItems = isTest ? matches('#learning__tasksNav_pager .learning__tasksNav_task').map(el => {
+        const numberText = [...el.querySelectorAll('span')].filter(visible).map(label).find(t => /^\d+$/.test(t)) || label(el);
+        const status = [el, ...el.querySelectorAll('[title],[aria-label]')].filter(visible)
+            .map(item => (item.getAttribute('title') || '') + ' ' + (item.getAttribute('aria-label') || '')).join(' ');
+        return {number: /^\d+$/.test(numberText) ? Number(numberText) : null,
+            current: el.classList.contains('learning__tasksNav_task--current'),
+            completed: el.classList.contains('learning__tasksNav_task--done'),
+            // Absence of a done class alone is not proof of a missing Test answer.
+            unanswered: /\bunanswered\b|\bnot (?:completed|answered|started)\b|\bincomplete\b/i.test(status)};
+    }).filter(item => item.number !== null) : [];
+    const navigationControls = isTest ? shown.filter(el => enabled(el) && (
+        (siteHost && ['learning__nextItem', 'learning__tasksNav_s'].includes(el.id)) ||
+        (unitTestPage && el.matches('button,a,input[type="button"],input[type="submit"],[role="button"]') &&
+            /^(next(?: question)?|submit(?: test)?|finish(?: test)?)$/i.test(label(el)))
+    )).map(el => ({...describeControl(el), kind: /^next\b/i.test(label(el)) ? 'next' :
+        /^(submit|finish)\b/i.test(label(el)) || el.id === 'learning__tasksNav_s' ? 'submit' : 'unknown'})) : [];
+    const testNavigation = isTest ? {
+        current: unitTestPage ? Number(unitTestPage.question) || null : lessonCounter ? Number(lessonCounter[1]) : null,
+        end: unitTestPage ? unitTestPage.questionEnd : lessonCounter ? Number(lessonCounter[1]) : null,
+        total: unitTestPage ? unitTestPage.questionTotal : lessonCounter ? Number(lessonCounter[2]) : null,
+        controls: navigationControls, pager: pagerItems,
+    } : null;
+    // Inspect the rendered warning, including the same-origin Colorbox iframe.
+    // Never turn the warning's OK/Submit button into a completion shortcut.
+    const incompletePattern = /(?:haven['’]t|have not|not)\s+answered\s+all\s+(?:of\s+)?(?:the\s+)?(?:test\s+)?questions|\bunanswered\s+(?:test\s+)?questions/i;
+    const dialogRoots = [...new Set([
+        ...shown.filter(el => el.matches('[role="dialog"],#colorbox,#cboxLoadedContent')),
+        ...shown.filter(el => el.id === 'btnOk' || el.id === 'btnCancel').map(el =>
+            el.closest('[role="dialog"],#cboxLoadedContent,#colorbox') || el.ownerDocument.body),
+    ])].filter(el => visible(el) && incompletePattern.test(el.innerText || ''))
+        .sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
+    const warningRoot = dialogRoots[0];
+    const cancelControls = warningRoot ? [...warningRoot.querySelectorAll('button,a,input,[role="button"]')]
+        .filter(el => visible(el) && enabled(el) && el.id !== 'btnOk' &&
+            /^(cancel|no|stay(?: in this (?:step|test))?|(?:return|back) to (?:the )?test|continue (?:answering|test|the test))$/i.test(label(el))) : [];
+    const incompleteSubmission = warningRoot ? {
+        text: warningRoot.innerText.trim().slice(0, 1800),
+        cancel: cancelControls.length === 1 ? describeControl(cancelControls[0]) : null,
+    } : null;
     const site = {
         learning: hasLearningShell, lesson: lessonTitle, step: stepTitle,
         unit: menuUnit?.label || carouselUnit?.label || '', lessons, unitTest,
         question: questionNumber, questionText: right ? right.innerText.trim() : '',
-        dropdowns, dropZones, bankTiles, inputs, reminder: reminderText,
-        testScore: resultText, unitTestPage,
+        dropdowns, dropZones, bankTiles, dragActivity, inputs, reminder: reminderText,
+        testScore: resultText, unitTestPage, testNavigation, incompleteSubmission,
         transcript: {
             available: siteHost && !!first('#seeAll'),
             open: siteHost && !!first('#textContainer'),
