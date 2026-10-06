@@ -98,6 +98,20 @@ def advance_decision(snapshot):
     return "submit", None
 
 
+def select_navigation_control(snapshot, kind):
+    """Choose an observed button for automatic navigation, not a guessed ID."""
+    controls = [item for item in (snapshot.get('site', {}).get('testNavigation') or {}).get('controls', [])
+                if item.get('kind') == kind and item.get('reachable') is not False]
+    main = [item for item in controls if item.get('region') == 'main' or
+            item.get('id') in {'learning__nextItem', 'learning__nextItemLink'}]
+    controls = main or controls
+    if len(controls) == 1:
+        return controls[0], None
+    return None, (f'Automatic navigation found {len(controls)} reachable {kind.title()} candidates instead of one. '
+                  f'Click the visible {kind.title()} button directly using its current browser index. '
+                  'If covered, close the question picker first; do not repeat advance_test unchanged.')
+
+
 def advance_progress(snapshot):
     """Semantic progress only: ignore clocks, tool reasons, focus and overlays."""
     site = snapshot.get('site', {})

@@ -220,6 +220,8 @@ class RunState:
                 return "Test uses answer, Next, Submit. CHECK and transcript are not required"
             intent = navigation_intent(label) if name == 'click' else None
             if intent or name == 'advance_test':
+                if not self.unit:
+                    return "Lock the visible current unit before advancing a Test"
                 kind, problem = advance_decision(snapshot)
                 if problem:
                     return problem

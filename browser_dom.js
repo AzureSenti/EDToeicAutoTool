@@ -211,11 +211,30 @@ function(mode, options, secrets) {
     });
     // A drop zone can contain its definition/heading before any answer is placed.
     // Only rendered answer tiles establish occupancy, not the container's text.
-    const tilesIn = container => [...container.querySelectorAll('.dnditem')].filter(visible)
-        .filter(el => !el.querySelector('.dnditem') && !el.closest('.ui-draggable-dragging'));
-    const bankAncestor = el => el.closest('#bankContainer,.prMT_T2T__wordsBankWrapper,[id^="bank_"]');
-    const zoneNodes = right ? [...right.querySelectorAll('.dndZone')].filter(visible)
-        .filter(el => !bankAncestor(el) && !el.querySelector('.dndZone')) : [];
+    const tileSelector = '.dnditem,.wordBankTile';
+    const zoneSelector = '.dndZone,.TTpanswerDiv.droptarget';
+    const tilesIn = container => [...container.querySelectorAll(tileSelector)].filter(visible)
+        .filter(el => !el.querySelector(tileSelector) && !el.closest('.ui-draggable-dragging'));
+    const bankAncestor = el => el.closest('#bankContainer,.prMT_T2T__wordsBankWrapper,[id^="bank_"],#TTpTablePlaceHolder,.wordsBankWrapper');
+    const zoneNodes = right ? [...right.querySelectorAll(zoneSelector)].filter(visible)
+        .filter(el => !bankAncestor(el) && !el.querySelector(zoneSelector)) : [];
+    // Legacy tiles remain under the bank in DOM after dropping. The site marks
+    // them wordBankTilePlaced and positions them over the destination blank.
+    // Associate only a placed tile whose rendered center belongs to ONE blank.
+    const legacyPlacements = new Map();
+    for (const tile of right ? [...right.querySelectorAll('.wordBankTilePlaced')].filter(visible) : []) {
+        const r = tile.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+        const owners = zoneNodes.filter(zone => {
+            if (!zone.matches('.TTpanswerDiv.droptarget')) return false;
+            const z = zone.getBoundingClientRect();
+            return x >= z.left && x <= z.right && y >= z.top && y <= z.bottom;
+        });
+        if (owners.length === 1) {
+            const items = legacyPlacements.get(owners[0]) || [];
+            items.push({id: tile.id || '', text: label(tile)});
+            legacyPlacements.set(owners[0], items);
+        }
+    }
     // Generate a selector from the CURRENT rendered structure, without adding
     // attributes to the page or assuming that all bank wrappers are .dndZone.
     const dragSelector = renderedSelector;
@@ -224,17 +243,22 @@ function(mode, options, secrets) {
         const parts = []; let node;
         while ((node = walker.nextNode())) {
             const el = node.parentElement;
-            if (el && visible(el) && !el.closest('.dnditem') && !/^(SCRIPT|STYLE|NOSCRIPT)$/.test(el.tagName)) {
+            if (el && visible(el) && !el.closest(tileSelector) && !/^(SCRIPT|STYLE|NOSCRIPT)$/.test(el.tagName)) {
                 const value = node.textContent.trim();
                 if (value) parts.push(value);
             }
         }
         return parts.join(' ').replace(/\s+/g, ' ').trim();
     };
-    const dropZones = zoneNodes.map(el => {
+    const dropZones = zoneNodes.map((el, index) => {
         const items = tilesIn(el).map(tile => ({id: tile.id || '', text: label(tile)}));
+        items.push(...(legacyPlacements.get(el) || []));
+        // Legacy cloze blanks have no IDs and render the dropped word directly.
+        // They begin with whitespace only; surrounding sentence text is outside.
+        if (!items.length && el.matches('.TTpanswerDiv.droptarget') && label(el))
+            items.push({id: '', text: label(el)});
         const rowPrompt = el.closest('.prMT_T2T__answersRow')?.querySelector('.prMT_T2T__answersText');
-        return {id: el.id, selector: dragSelector(el), prompt: rowPrompt && visible(rowPrompt) ? label(rowPrompt) : staticDragText(el), display: label(el),
+        return {id: el.id || `dropzone:${index + 1}`, domId: el.id || '', selector: dragSelector(el), prompt: rowPrompt && visible(rowPrompt) ? label(rowPrompt) : staticDragText(el), display: label(el),
             text: items.map(item => item.text).join(' '), items, filled: items.length > 0};
     });
     const bankTiles = right ? tilesIn(right).filter(el => bankAncestor(el) ||
@@ -308,12 +332,39 @@ function(mode, options, secrets) {
             // Absence of a done class alone is not proof of a missing Test answer.
             unanswered: /\bunanswered\b|\bnot (?:completed|answered|started)\b|\bincomplete\b/i.test(status)};
     }).filter(item => item.number !== null) : [];
-    const navigationControls = isTest ? shown.filter(el => enabled(el) && (
-        (siteHost && ['learning__nextItem', 'learning__tasksNav_s'].includes(el.id)) ||
-        (unitTestPage && el.matches('button,a,input[type="button"],input[type="submit"],[role="button"]') &&
-            /^(next(?: question)?|submit(?: test)?|finish(?: test)?)$/i.test(label(el)))
-    )).map(el => ({...describeControl(el), kind: /^next\b/i.test(label(el)) ? 'next' :
-        /^(submit|finish)\b/i.test(label(el)) || el.id === 'learning__tasksNav_s' ? 'submit' : 'unknown'})) : [];
+    const navCaption = el => (el.innerText?.trim() || el.getAttribute('aria-label') ||
+        el.getAttribute('title') || (el.matches('input[type="button"],input[type="submit"]') ? el.value : '') || '')
+        .trim().replace(/\s+/g, ' ');
+    const navKind = el => /^next(?: question)?$/i.test(navCaption(el)) ? 'next' :
+        /^(submit|finish)(?: test)?$/i.test(navCaption(el)) || el.id === 'learning__tasksNav_s' ? 'submit' : 'unknown';
+    const navSelector = el => {
+        if (el.ownerDocument !== document || el.getRootNode() !== document) return null;
+        if (el.id && document.querySelectorAll('[id=' + JSON.stringify(el.id) + ']').length === 1)
+            return '[id=' + JSON.stringify(el.id) + ']';
+        const parts = [];
+        for (let node = el; node && node.parentElement; node = node.parentElement) {
+            const siblings = [...node.parentElement.children].filter(other => other.tagName === node.tagName);
+            parts.unshift(node.tagName.toLowerCase() + ':nth-of-type(' + (siblings.indexOf(node) + 1) + ')');
+        }
+        return 'html > ' + parts.join(' > ');
+    };
+    // Recognize actual labeled controls even when the lesson uses another ID.
+    // Answer panels and dialogs are not Test navigation areas.
+    const navNodes = isTest ? shown.filter(el => enabled(el) && onScreen(el) && (
+        (siteHost && ['learning__nextItem', 'learning__nextItemLink', 'learning__tasksNav_s'].includes(el.id)) ||
+        (el.matches('button,a,input[type="button"],input[type="submit"],[role="button"]') &&
+            !el.closest('#rightDiv,#testAnswers,[role="dialog"],#colorbox') && navKind(el) !== 'unknown')
+    )) : [];
+    // A wrapper and its nested link describe one button, not two candidates.
+    const navigationControls = navNodes.filter(el => !navNodes.some(other => other !== el &&
+        el.contains(other) && navKind(el) === navKind(other))).map(el => {
+        const r = el.getBoundingClientRect();
+        const hit = el.ownerDocument.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return {...describeControl(el), label: navCaption(el), kind: navKind(el), selector: navSelector(el),
+            region: el.closest('#learning__nextItem,#learning__nextItemLink') ? 'main' :
+                el.closest('#learning__tasksNav_pager,#learning__tasksNav_s') ? 'picker' : 'other',
+            reachable: !!hit && (hit === el || el.contains(hit))};
+    });
     const testNavigation = isTest ? {
         current: unitTestPage ? Number(unitTestPage.question) || null : lessonCounter ? Number(lessonCounter[1]) : null,
         end: unitTestPage ? unitTestPage.questionEnd : lessonCounter ? Number(lessonCounter[1]) : null,

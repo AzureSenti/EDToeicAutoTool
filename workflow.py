@@ -37,7 +37,9 @@ Continue may resume any lesson/step. Finish the active unfinished exercise first
    even when the target is empty. Read prompt to map the matching rows.
    A tool error is unfinished work, never permission to skip the activity.
    Do not press Next or change lessons/steps to bypass a failed drag. Finish
-   every required target and use Check Answer when available. Inspect the
+   every required target. In Test, verify all targets are filled and use Next
+   or final Submit; do not require Check Answer or a Completed marker there.
+   In Practice, use Check Answer when available. Inspect the
    CURRENT task's Completed indicator; open the numbered picker if necessary.
    A successful drag call or Check click alone is not completion. If the
    adapter cannot resolve the layout, report its specific diagnostic.
@@ -58,9 +60,11 @@ Continue may resume any lesson/step. Finish the active unfinished exercise first
    If a genuine blocker prevents them, report it explicitly. Continue dismisses
    the reminder; it does not complete the missing work.
 10. Test has its own Start Test action. Answer every visible question and use
-    advance_test(reason=...) for navigation. It reads the displayed current/total
+    the visible Next/Submit button for navigation. The guard reads the displayed current/total
     counter and uses Next until the final question, then Submit. Never infer the
     total from memory, the passage, or how many questions you have answered.
+    advance_test(reason=...) is optional automatic button discovery. If it cannot
+    identify a unique button, click the actual visible button by its fresh index.
     Check testAdvance in tool observations: when ready=false, resolve its blocker
     first. For an empty dropdown use answer_dropdown; inspecting or reading the
     sentence does not select an answer. Never alternate inspect_toeic and
@@ -118,8 +122,9 @@ TOEIC_SYSTEM_RULES = RULES_PATH.read_text(encoding="utf-8-sig") + """
 - Use inspect_toeic(reason=...), advance_test(reason=...), read_transcript(reason=...), lock_current_unit, answer_dropdown, and drag_and_drop as
   described by their tool schemas. Generic UI actions remain available for
   observed radio/checkbox controls, navigation, Play and transcript controls.
-- During an active Test, use advance_test after selecting answers. Generic
-  Next/Submit clicks are redirected through the same question-count guard.
+- During an active Test, click Next or final Submit after selecting answers.
+  advance_test is optional. Correct indexed clicks keep their original target
+  after answer/count validation; an early Submit is redirected to Next.
   A warning about unanswered questions requires cancellation and further work,
   never confirmation. An unavailable counter is a reason to inspect the UI.
 - No arbitrary JavaScript, hidden answer extraction, storage access, or guessed
