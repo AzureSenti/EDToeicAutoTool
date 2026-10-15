@@ -282,6 +282,35 @@ const options = {origins: ['https://toeic.test'], unitSelector: '', completionSe
             await page.locator('.wordBankTilePlaced').evaluate(el => {el.style.top = '300px';});
             assert.equal((await probe()).site.dragActivity.filledTargets, 0);
         });
+        await test('live radio selections include all question groups with per-option names', async () => {
+            await set(testShell('<div>5 / 5</div>'), lessonURL);
+            await page.locator('#rightDiv').evaluate(el => { el.innerHTML = [1,2,3,4].map(q =>
+                [1,2,3].map(a => `<input type="radio" id="question-${q}_answer-${a}" name="question-${q}_answer-${a}">`).join('')).join(''); });
+            await page.locator('#question-1_answer-2').check();
+            const inputs = (await probe()).site.inputs;
+            assert.equal(inputs.length, 12);
+            assert.deepEqual(inputs.filter(item => item.checked).map(item => item.id), ['question-1_answer-2']);
+            assert.equal(await page.locator('#question-1_answer-2').getAttribute('checked'), null);
+            await page.locator('#question-2_answer-3').check();
+            assert.equal((await probe()).site.inputs.filter(item => item.checked).length, 2);
+        });
+        await test('answer-data identities use full visible option groups without clicking or resetting answers', async () => {
+            await set(testShell('<div>1 / 3</div>'), lessonURL);
+            await page.locator('#rightDiv').evaluate(el => {el.innerHTML = [1,2].map(q =>
+                `<section><h3>${q === 1 ? 'Where is the meeting?' : 'Who attends the meeting?'}</h3>` +
+                ['Office','Restaurant','Park'].map((text, i) => `<input type="radio" id="question-${q}_answer-${i}" name="question-${q}_answer-${i}"><label for="question-${q}_answer-${i}">${text}</label>`).join('') + '</section>').join('') +
+                '<button id="SeeAnswer" onclick="window.reveals=(window.reveals||0)+1">Show Answer</button>';});
+            await page.locator('#question-1_answer-1').check();
+            const state = (await probe()).site;
+            assert.equal(state.answerChoices.length, 6);
+            assert.deepEqual(state.answerChoices.slice(0,3).map(c => c.group), ['question-1','question-1','question-1']);
+            assert.deepEqual(state.answerChoices.slice(0,3).map(c => c.text), ['Office','Restaurant','Park']);
+            assert.ok(state.answerChoices[0].context.includes('Where is the meeting?'));
+            assert.ok(!state.answerChoices[0].context.includes('Who attends'));
+            assert.equal(state.answerChoices[1].checked, true);
+            assert.equal(await page.locator('#question-1_answer-1').isChecked(), true);
+            assert.equal(await page.evaluate('window.reveals || 0'), 0);
+        });
         console.log(`${passed} DOM fixture tests passed`);
     } finally {
         await browser.close();

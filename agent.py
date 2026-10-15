@@ -10,6 +10,7 @@ from datetime import datetime
 from importlib.metadata import version
 
 from authentication import Authenticator
+from answer_data import AnswerData, answer_guidance
 from exercise_tools import build_tools
 from run_state import RunState, test_in_progress
 from settings import ROOT, Redactor, SafeFormatter, Settings, configure_logging
@@ -68,6 +69,7 @@ async def run(settings, *, login_only=False, guess_unavailable_listening=False):
     auth = Authenticator(settings, logger, redact)
     auth.current_unit = lambda: state.unit
     tab_flow = TabFlow(settings, state, logger, redact)
+    answer_data = AnswerData(logger) if settings.answer_data_enabled and not login_only else None
     browser = BrowserSession(
         headless=False, user_data_dir=ROOT / "browser_profile", keep_alive=True,
         executable_path=settings.browser_executable or None,
@@ -86,6 +88,8 @@ async def run(settings, *, login_only=False, guess_unavailable_listening=False):
                         fallback_config.summary() if fallback_config else "disabled", model_options["use_vision"])
             logger.info('[TOKENS] history_items=%s; minimum_step_interval=%ss; tool_examples=%s',
                         settings.max_history_items, settings.min_step_interval, settings.tool_examples)
+            logger.info('[AUDIO] enabled=%s; Google audio model/key configured=%s; microphone remains denied',
+                        settings.audio_enabled, all(settings.audio_config()))
         async with asyncio.timeout(60):
             # The local watchdog in pinned Browser Use 0.13.10 can kill an
             # owned process on BrowserStopEvent even with keep_alive=True.
@@ -93,6 +97,8 @@ async def run(settings, *, login_only=False, guess_unavailable_listening=False):
             browser.browser_profile.cdp_url = await ensure_detached_browser(browser.browser_profile, logger)
             browser.browser_profile.is_local = False
             await browser.start()
+        if answer_data:
+            await answer_data.start(browser.cdp_url)
         # Deny microphone even if the persistent profile previously granted permission.
         await browser.cdp_client.send.Browser.setPermission({
             "permission": {"name": "microphone"}, "setting": "denied",
@@ -222,6 +228,14 @@ async def run(settings, *, login_only=False, guess_unavailable_listening=False):
                     current_agent.stop()
                 else:
                     guide_current_activity(current_agent, snapshot)
+                    # One-time read-state results survive Browser Use's prompt preparation.
+                    from browser_use import ActionResult
+                    previous = [item for item in (current_agent.state.last_result or [])
+                                if not (item.metadata or {}).get('runtime_answer_data')]
+                    matches = answer_data.hints(snapshot) if answer_data and state.unit else []
+                    current_agent.state.last_result = previous + ([ActionResult(
+                        extracted_content=answer_guidance(matches), include_extracted_content_only_once=True,
+                        metadata={'runtime_answer_data': True})] if matches else [])
             except TimeoutError as exc:
                 logger.warning("[STATE] %s", exc)
                 state.stop("blocked", str(exc))
@@ -261,6 +275,8 @@ async def run(settings, *, login_only=False, guess_unavailable_listening=False):
         state.stop("blocked", "Run failed: " + type(exc).__name__)
         return 2
     finally:
+        if answer_data:
+            await answer_data.close()
         try:
             state.save(run_dir / "state.json", redact)
         except OSError as exc:

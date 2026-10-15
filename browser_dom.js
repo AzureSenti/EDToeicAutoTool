@@ -389,11 +389,38 @@ function(mode, options, secrets) {
         text: warningRoot.innerText.trim().slice(0, 1800),
         cancel: cancelControls.length === 1 ? describeControl(cancelControls[0]) : null,
     } : null;
+    // Answer data is useful only when every option can be tied to a visible group.
+    const answerRoot = right || testWrapper;
+    const answerInputs = answerRoot ? [...answerRoot.querySelectorAll('input[type="radio"],input[type="checkbox"]')]
+        .filter(visible) : [];
+    const answerGroup = el => {
+        const numbered = el.id.match(/^question-(\d+)_answer-/);
+        if (numbered) return 'question-' + numbered[1];
+        for (let node = el.parentElement; node && answerRoot.contains(node); node = node.parentElement)
+            if (/^q\d+$/.test(node.id)) return node.id;
+        return el.name || '';
+    };
+    const answerChoices = answerInputs.map(el => {
+        const group = answerGroup(el);
+        const labels = [...(el.labels || [])].filter(visible);
+        const option = labels.length === 1 ? labels[0] :
+            el.closest('.lessonMultipleAnswer,.prMCQ__answer');
+        let context = option || el.parentElement;
+        for (let parent = context?.parentElement; parent && answerRoot.contains(parent); parent = parent.parentElement) {
+            const members = answerInputs.filter(input => parent.contains(input));
+            if (members.some(input => answerGroup(input) !== group)) break;
+            context = parent;
+            if (parent === answerRoot) break;
+        }
+        return {id: el.id, group, type: el.type, text: option ? label(option) : '',
+            checked: !!el.checked, disabled: !!el.disabled,
+            context: (context?.innerText || '').trim().slice(0, 10000)};
+    });
     const site = {
         learning: hasLearningShell, lesson: lessonTitle, step: stepTitle,
         unit: menuUnit?.label || carouselUnit?.label || '', lessons, unitTest,
         question: questionNumber, questionText: right ? right.innerText.trim() : '',
-        dropdowns, dropZones, bankTiles, dragActivity, inputs, reminder: reminderText,
+        dropdowns, dropZones, bankTiles, dragActivity, inputs, answerChoices, reminder: reminderText,
         testScore: resultText, unitTestPage, testNavigation, incompleteSubmission,
         transcript: {
             available: siteHost && !!first('#seeAll'),

@@ -56,8 +56,7 @@ def answer_problem(snapshot):
             known = True
             # TOEIC assigns a DIFFERENT HTML name to each radio option. Its
             # question-N_answer-M ID, rather than name, identifies the group.
-            match = re.fullmatch(r"(.+?)[_-]answer[-_]\d+", item.get("id", ""), re.I)
-            group = match[1] if match else item.get("name") or kind
+            group = answer_group_id(item) or kind
             groups.setdefault(group, []).append(bool(item.get("checked")))
         elif kind in {"text", "textarea", "number", "search"}:
             known = True
@@ -76,6 +75,42 @@ def answer_problem(snapshot):
     if not known:
         return "No supported Test answer controls are visible. Inspect the loaded question before advancing."
     return None
+
+
+def answer_group_id(item):
+    match = re.fullmatch(r"(.+?)[_-]answer[-_]\d+", item.get('id', ''), re.I)
+    return match[1] if match else item.get('name') or None
+
+
+def radio_progress(snapshot):
+    """Summarize entered selections, not correctness or server completion."""
+    groups = {}
+    unknown = 0
+    for item in snapshot.get('site', {}).get('inputs', []):
+        if item.get('type', '').lower() != 'radio':
+            continue
+        group = answer_group_id(item)
+        if not group:
+            unknown += 1
+            continue
+        groups.setdefault(group, []).append(item)
+    result = [{'group': group, 'selected': [item.get('id') for item in items if item.get('checked')],
+               'answered': any(item.get('checked') for item in items)} for group, items in groups.items()]
+    missing = [item['group'] for item in result if not item['answered']]
+    if missing:
+        instruction = 'Keep the existing selections. Answer the remaining radio groups: ' + ', '.join(missing) + '.'
+    elif unknown:
+        instruction = 'Inspect remaining questions; some radio controls have no reliable group identity.'
+    elif result:
+        site = snapshot.get('site', {})
+        is_test = bool(site.get('unitTestPage')) or 'test' in site.get('step', '').casefold()
+        instruction = ('All visible radio groups have a selection. Complete any other blanks, then '
+                       + ('use the validated Next/Submit workflow; Test has no Check.' if is_test else
+                          'use Next directly, without Check Answer or correctness retries.')
+                       + ' Selected does not mean correct. Do not reselect the same radio.')
+    else:
+        instruction = ''
+    return {'groups': result, 'unansweredGroups': missing, 'unknownControls': unknown, 'instruction': instruction}
 
 
 def advance_decision(snapshot):

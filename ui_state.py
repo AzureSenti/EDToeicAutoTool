@@ -6,7 +6,7 @@ import re
 import time
 
 from authentication import inspect_page
-from quiz_navigation import advance_decision, select_navigation_control
+from quiz_navigation import advance_decision, radio_progress, select_navigation_control
 
 
 def content_key(snapshot):
@@ -80,7 +80,7 @@ def resume_guidance(snapshot):
           and 'test' not in site.get('step', '').casefold()):
         mode, instruction = 'drag', (
             'Resume this CURRENT drag activity. Read dropZones.prompt and bankTiles, then use drag_and_drop. '
-            'Finish its required targets and confirm Completed before leaving. '
+            'Fill every required target, confirm actual placement, then use Next without Check. '
             'Do not switch to Lesson 1 just because it is first in an old plan.')
     elif popup.get('question') or (site.get('learning') and 'test' in site.get('step', '').casefold()):
         mode, instruction = 'test', (
@@ -109,6 +109,9 @@ def observation(snapshot):
         "testNavigation", "incompleteSubmission",
     )}
     result['resumeGuidance'] = resume_guidance(snapshot)
+    radios = radio_progress(snapshot)
+    if radios['groups'] or radios['unknownControls']:
+        result['radioProgress'] = radios
     is_test = bool(site.get('unitTestPage')) or 'test' in site.get('step', '').casefold()
     if is_test and not site.get('testScore'):
         kind, problem = advance_decision(snapshot)
@@ -123,12 +126,15 @@ def observation(snapshot):
         'Both paths check the rendered current/total question count. '
         'A visible Submit button does not mean this is the final question. Never infer the total from memory. '
         'If the site warns that questions are unanswered, cancel the warning and finish them; never confirm Submit. '
-        'No CHECK or transcript is expected here. For unavailable Listening use a guess only when the run authorizes it. '
+        'No CHECK or transcript button is expected here. Use listen_to_audio for actual Listening input. '
+        'For unavailable Listening use a guess only when the run authorizes it. '
         'Do not leave/restart the test because an answer is uncertain.' if is_test else
         'LESSON: For media, open the available Transcript/Text/Script control, read it fully and retain facts before Next. '
-        'Playback alone does not provide source comprehension. In Practice answer, CHECK when available, then Next. '
+        'If no complete transcript exists, use listen_to_audio; it does not require a microphone. '
+        'Playback alone does not provide source comprehension. In Practice enter every answer, confirm entry, then Next. '
+        'Never click Check Answer or retry answers because of correctness feedback. '
         'For drag tasks, dropZones.items are entered tiles; display/prompt may be definitions in EMPTY targets. '
-        'After filling targets and checking, inspect the current task Completed indicator in the numbered picker. '
+        'After all targets contain answer tiles, use Next without grading; audit lesson completion separately. '
         'A failed/ambiguous drag is unfinished work: never bypass it with Next or a lesson/step change.')
     return json.dumps(result, ensure_ascii=False, separators=(',', ':'))
 

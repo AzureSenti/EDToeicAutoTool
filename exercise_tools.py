@@ -7,8 +7,9 @@ import re
 from authentication import inspect_page
 from drag_state import clean_text, drag_context, leaves_drag_activity
 from dropdown_state import dropdown_context, resolve_dropdown, same_dropdown
-from quiz_navigation import advance_decision, navigation_intent, question_range, select_navigation_control
-from run_state import forbidden_control, same_unit, source_key, test_in_progress
+from listening import ListeningError, ListeningService, audio_context
+from quiz_navigation import advance_decision, navigation_intent, question_range, radio_progress, select_navigation_control
+from run_state import SKIP_CHECK_MESSAGE, check_answer_control, forbidden_control, same_unit, source_key, test_in_progress
 from ui_state import content_key, id_selector, observation, settled_snapshot, visible_elements
 
 
@@ -93,6 +94,20 @@ def navigation_identity(node):
             return ''  # Opening a picker/menu is allowed for inspection.
         node = getattr(node, 'parent_node', None)
     return ''
+
+
+def selected_radio_id(node, snapshot):
+    """Match a concrete input/label to live checked properties, never HTML attributes."""
+    attrs = getattr(node, 'attributes', {})
+    tag = getattr(node, 'tag_name', '').lower()
+    identifier = (attrs.get('id') if tag == 'input' and attrs.get('type', '').lower() == 'radio'
+                  else attrs.get('for') if tag == 'label' else None)
+    if not identifier:
+        return None
+    matches = [item for item in snapshot.get('site', {}).get('inputs', []) if item.get('id') == identifier]
+    if len(matches) == 1 and matches[0].get('type') == 'radio' and matches[0].get('checked') is True:
+        return identifier
+    return None
 
 
 async def click_observed_control(browser, page, settings, snapshot, control):
@@ -201,6 +216,8 @@ async def physical_drag(browser, page, source, target, mode="smooth"):
 def build_tools(settings, auth, state, llm, logger, tab_flow):
     from browser_use import ActionResult, BrowserSession, Tools
 
+    listening = ListeningService(settings, state, logger)
+
     def terminal():
         return ActionResult(is_done=True, success=state.status == "completed", extracted_content=state.reason)
 
@@ -208,10 +225,13 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
         result = observation(snapshot)
         if drag_context(snapshot):
             problem = state.drag_progress_problem(snapshot)
-            result += '\nDrag task: ' + (problem or 'Entered tiles and the current task Completed indicator are confirmed; navigation is allowed.')
+            result += '\nDrag task: ' + (problem or 'Every target contains an answer tile; use Next without Check. Unit completion still requires site evidence.')
         source = state.source_text.get(source_key(snapshot))
         if source:
             result += '\nPreviously read source for this lesson:\n' + source
+        audio = state.audio_text.get(audio_context(snapshot))
+        if audio:
+            result += '\nAudio-model transcription for this question (may contain recognition errors):\n' + audio
         return result
 
     def observed_result(snapshot, note='Inspected the current rendered TOEIC state.', *, memory=None):
@@ -361,7 +381,10 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                     # Preserve a concrete, correctly identified button. Auto
                     # discovery need not identify that same button a second time.
                     logger.info('[TEST] direct %s accepted; count=%s; index=%s', kind, question_range(snapshot), params['index'])
-                blocked = forbidden_control(metadata) or state.admit(name, params, snapshot, label, control_type, nav_identity)
+                blocked = forbidden_control(metadata) or (
+                    SKIP_CHECK_MESSAGE if name == 'click' and control_type not in {'radio', 'checkbox', 'text'}
+                    and check_answer_control(label, metadata) else None
+                ) or state.admit(name, params, snapshot, label, control_type, nav_identity)
                 if not blocked and test_in_progress(snapshot) and name == 'click' and re.search(
                         r'learning__dropDown(?:Li|ListTitleW|List_item)|sitemenu__', metadata):
                     blocked = 'Finish the active Test using Next/Submit; do not exit through the lesson/step menu'
@@ -393,6 +416,28 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                                 + updated.get('site', {}).get('step', '') + '; do not restart at Lesson 1.',
                             metadata={'guard_rejected': True, 'recovery': 'resume_current_activity'})
                     return ActionResult(error=blocked)
+                if name == 'click' and state.unit and snapshot.get('authenticated'):
+                    already_selected = selected_radio_id(node, snapshot)
+                    if already_selected:
+                        updated = await settled_snapshot(page, settings)
+                        state.observe(updated)
+                        if state.status != 'running':
+                            return terminal()
+                        if (updated.get('target_id') != snapshot.get('target_id') or
+                                content_key(updated) != content_key(snapshot)):
+                            return observed_result(updated, 'The answer/question state changed. The old click was discarded; inspect current selections.')
+                        if selected_radio_id(node, updated):
+                            attempts = state.recover_selected_radio(updated, already_selected)
+                            progress = radio_progress(updated)
+                            logger.info('[RECOVERY] selected radio=%s; duplicate click skipped; attempts=%s/6; unanswered_groups=%s',
+                                        already_selected, attempts, progress['unansweredGroups'])
+                            if state.status != 'running':
+                                return terminal()
+                            guidance = (f'Radio {already_selected} is already selected (live checked=true). '
+                                        'No click was dispatched; the previous selection succeeded. ' + progress['instruction'])
+                            result = observed_result(updated, guidance, memory=guidance)
+                            result.metadata = {'recovery': 'already_selected_radio', 'attempt': attempts}
+                            return result
                 # Only admitted actions enter the physical-action stall counter.
                 # Rejected navigation has the independent bounded recovery above.
                 if name not in {'advance_test', 'answer_dropdown'} and state.track_action(name, params, snapshot, label or metadata):
@@ -495,6 +540,33 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
         if not reason.strip():
             return ActionResult(error='Give a non-empty reason for advancing the Test')
         return await advance_current_test(browser_session)
+
+    @tools.action(description="Listen to the actual audio/video file of the current question, including Tests without transcripts. Returns an audio-model transcription, not an answer key. Use reason and optional observed media_number (0 chooses the unique/playing player). Does not click Play, Record, Next or Submit; no microphone. Prefer the visible lesson transcript when available.")
+    async def listen_to_audio(reason: str, browser_session: BrowserSession, media_number: int = 0) -> ActionResult:
+        if not reason.strip() or media_number < 0:
+            return ActionResult(error='Give a reason and a non-negative observed media_number')
+        page = await browser_session.get_current_page()
+        snapshot = await settled_snapshot(page, settings)
+        state.observe(snapshot)
+        if state.status != 'running':
+            return terminal()
+        if not state.unit or not snapshot.get('authenticated') or snapshot.get('login') or snapshot.get('conflict'):
+            return ActionResult(error='Lock the authenticated current unit before listening')
+        current = next((row for row in snapshot.get('site', {}).get('lessons', []) if row.get('current')), {})
+        if current.get('skill', '').casefold() == 'speaking':
+            return ActionResult(error='Speaking is still excluded. This tool supplies Listening input only.')
+        try:
+            async with asyncio.timeout(115):
+                text = await listening.listen(browser_session, snapshot, media_number)
+        except (ListeningError, TimeoutError) as exc:
+            message = str(exc) if isinstance(exc, ListeningError) else 'Listening timed out; no complete audio is confirmed.'
+            return ActionResult(error=message)
+        return ActionResult(extracted_content='Audio-model transcription from the current media (recognition errors are possible):\n'
+            + text + '\nReason from this source and the visible question/choices. Select an answer separately. '
+            'In Test use Next/Submit after selection; no CHECK or transcript button is needed. '
+            'Reading the file does not mark playback complete; use the visible Play if the lesson requires it.',
+            include_extracted_content_only_once=True,
+            long_term_memory='Real audio input was transcribed for the current question. inspect_toeic restores its cached text; do not guess merely because the website has no transcript.')
 
     @tools.action(description="Open the observed See Text transcript control in Explore/Practice and read its rendered source text. Give a reason. This never opens See Answer and is not used inside Test. The source is retained for later questions in this lesson.")
     async def read_transcript(reason: str, browser_session: BrowserSession) -> ActionResult:
@@ -694,7 +766,7 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                 return failure('The drag was dispatched, but no matching answer tile is confirmed inside the requested target. Inspect overlays/editing state before retrying.', updated)
             completion_instruction = ('Fill every remaining Test target, then use Next or final Submit. No Check/Completed indicator is required in Test.'
                                       if test_in_progress(updated) else
-                                      'Finish the remaining targets and confirm the current task Completed indicator before Next.')
+                                      'Fill every remaining target, confirm placement, then use Next without Check Answer.')
             return observed_result(updated, 'Answer tile placement confirmed. Re-read the bank before the next drag. '
                 + completion_instruction,
                 memory='Placed ' + source_description + ' in ' + target_description +
