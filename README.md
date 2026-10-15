@@ -22,6 +22,57 @@ Exit codes: `0` for verified scope completion or a successful diagnostic command
 
 ## Workflow confirmed through the real interface
 
+### Passive answer data (2026-10-15)
+
+The user permits reading answer data provided it does not activate Show/See Answer
+and clear entered responses. `TOEIC_ANSWER_DATA_ENABLED=1` (default) enables
+`answer_data.py`; set it to `0` in `.env` to disable it. Start normally with
+`uv run python agent.py`. No new dependency or extension installation is required.
+
+This is a separately implemented passive reader, informed by the response shape
+in [EDAns](https://github.com/nvbangg/EDAns). It reads already-completed JSON
+responses for the recognized `GetItem` endpoints on `*.engdis.com`. It does not
+copy the extension's URL rewriting, request replay, token storage, Space shortcut
+or automatic drag behavior. A separate loopback CDP connection avoids replacing
+Browser Use's network/download callbacks; it observes existing and newly created
+page tabs. It never sends a website request, reloads a page, changes an answer,
+clicks reveal/grade controls, or submits work.
+
+Only recognized radio/checkbox data is used: explicit correct/incorrect flags,
+a question text, and the entire unique option set must match a rendered question
+group. Cache entries are scoped to a tab/document and bound to the matched
+unit/lesson/step/question; newer requests invalidate older answers, and unmatched
+or expired data is discarded. Hints go to the agent automatically before its
+next step. It must still enter and confirm answers through normal guarded UI
+actions, then Next/final Submit. Matched hints can replace audio inference for
+those questions; unmatched questions use normal reasoning/transcripts/audio.
+One action per agent step, no Check Answer, no Show Answer, and unit boundaries
+remain in force.
+
+Limitations: normal responses may omit answer flags (EDAns requests a different
+API mode). This reader deliberately does not reproduce that request. Missing
+question text, ambiguous/duplicate choices, dropdowns, drag/drop, image-only
+options, other response schemas/domains and inaccessible frames fall back to
+the existing workflow. Requests completed before the observer attached are not
+replayed; do not restart/reload a test merely to obtain hints. This is not full
+EDAns parity or a guarantee of correctness/completion. Live TOEIC response
+coverage still needs validation; local tests use synthetic response/DOM fixtures.
+
+Validation also includes real Chrome/CDP transport with intercepted fixture
+responses, two page tabs, preserved existing radio selection, and an assertion
+that the observer sends no duplicate API requests. Run it with
+`uv run python tests/answer_data_browser_smoke.py`; it creates and closes only
+an isolated headless test profile, not the learning browser.
+
+Look for `[ANSWERS] response inspected; recognized_groups=N`, then
+`[ANSWERS] matched_groups=N`. Zero matches or an observer error should not stop
+the run or cause repeated inspection. No headers, tokens, raw response bodies
+or request URLs are written to diagnostics. Matched answer text is sent to the
+configured agent model and can appear in optional conversation logging. The
+in-memory cache is cleared on shutdown; only the observer connection is closed.
+
+### Previously observed UI behavior
+
 1. Member Login can redirect to a separate Notifications Center origin.
 2. The profile reminder's **Hide message** control leads to the course page.
 3. The current Continue carousel identifies the unit. The module heading and All Units cards are separate UI elements.
@@ -140,7 +191,7 @@ Unit Test completion is recognized from its visible View Results link in the loc
 
 The supplied failure log showed the model inventing a three-question total and clicking `#learning__tasksNav_s`, a Submit control available before the end. It then tried to confirm the site's unanswered-questions warning; the unnamed input button was rejected repeatedly until stalled-action detection stopped the run.
 
-`advance_test(reason=...)` reads the rendered current/total counter (including question ranges in a Unit Test), checks the visible entered responses, and chooses Next while questions remain. Generic Next/Submit proposals in an active Test go through the same guard, so an early Submit proposal uses Next when the current answers are entered. At the displayed end, explicit unanswered markers in the visible question picker block submission. A missing counter or unfamiliar answer layout produces a diagnostic, never a guessed submission.
+Prefer clicking the visible Next or final Submit button. `advance_test(reason=...)` is an optional helper that reads the rendered current/total counter (including question ranges in a Unit Test), checks visible entered responses, and discovers a navigation button. Both paths validate answers and counts. A correctly identified indexed click retains its target; it does not require automatic discovery to find that same button again. An early Submit proposal uses Next when the current answers are entered. At the displayed end, explicit unanswered markers in the visible question picker block submission. A missing counter or unfamiliar answer layout produces a diagnostic, never a guessed submission.
 
 If the site still reports unanswered questions, the adapter cancels using the uniquely identified Cancel/Stay control, including controls inside the same-origin warning iframe. It discards the pending model action before looking up a stale index or counting repeated clicks. The observation tells the worker to finish or revisit missing questions. Unknown or ambiguous cancellation controls remain blocked; OK/Submit is never a fallback. Input-button captions are now read from `value` as well as text/ARIA labels.
 
@@ -192,8 +243,69 @@ This patch was reviewed against the supplied log and installed library code. Pyt
 
 The September 25 log shows Test navigation rejected because current/total question counts were unavailable. The outer action guard returned a terse error before the custom navigation tool could attach its observation. Alternating inspection and navigation also bypassed the physical-action repetition counter.
 
-The rendered counter reader now handles numbers split across nested spans in the learning navigation, excludes fractions inside the question and hidden counters, and rejects conflicting counts. Both explicit `advance_test` and ordinary Next/Submit proposals use the same settled-state validation. Observations expose `testAdvance.ready`, `action` and `blocker`; an empty answer must be entered before advancing. Three rejected requests on unchanged question/answer state stop the run with a diagnostic instead of looping. Inspection, timer changes and changed reason strings do not reset this budget.
+The rendered counter reader now handles numbers split across nested spans in the learning navigation, excludes fractions inside the question and hidden counters, and rejects conflicting counts. Both explicit `advance_test` and ordinary Next/Submit proposals use the same settled-state validation. Observations expose `testAdvance.ready`, `action` and `blocker`; an empty answer must be entered before advancing. Three answer/count rejections on unchanged question/answer state stop the run with a diagnostic instead of looping. Inspection, timer changes and changed reason strings do not reset this budget. Automatic button-discovery failures return a current-index recovery instruction without consuming that budget; Browser Use's normal consecutive-error limit still applies.
 
 Look for `[TEST] advance rejected=.../3`, `count`, `counter evidence`, and `reason` in `logs/<run>/session.log`. `state.json` records `test_advance_rejections`. If the counter remains unavailable, report that diagnostic and inspect the rendered navigation layout; do not bypass the guard or assume Submit is correct because it is visible. Restart the worker with `uv run python agent.py --guess-unavailable-listening` to retain the authorized fallback for inaccessible Listening; the normal startup resumes the existing profile and locks the current unit.
 
 Validation: 74 Python tests and 23 offline Chromium DOM fixtures pass, including split/ambiguous counters, unanswered dropdowns, grouped Unit Test questions, alternating rejected actions and one-click Next/Submit. Existing test doubles were updated for the current answer-entry guards, source retention, drag hit-testing and dynamic Agent keyword options. No dependency changes or live model calls were made. The failing live Chrome tab was not available through the connected browser tool, so a full live Unit 5 run has not been verified by this patch.
+
+## Listening without a website transcript
+
+`listen_to_audio(reason, media_number=0)` reads the current audio/video player's actual file and sends its bytes to a separate Google audio model. It returns a complete transcription for the browser agent to reason from alongside the question and choices. It does not select answers, click Play, advance the test, access hidden answer keys, or request microphone access. Speaking remains skipped. When no matched passive answer data is available, use the visible lesson transcript first when it is complete; in Tests without transcript controls, try real audio before an explicitly authorized guess.
+
+Run normally with `uv run python agent.py`. Listening is enabled by default. When the primary/fallback is Google, its model/key are inherited; the chosen model must support audio input. To choose an independent audio model, including when browser reasoning uses another provider, configure these in the local `.env` (see `.env.example`):
+
+```env
+TOEIC_AUDIO_ENABLED=1
+TOEIC_AUDIO_MODEL=your-google-model-with-audio-input
+TOEIC_AUDIO_API_KEY=your-google-api-key
+```
+
+The key falls back to `GOOGLE_API_KEY` or the configured Google provider key. An OpenAI/local-provider key is never reused as a Google key. Set `TOEIC_AUDIO_ENABLED=0` to disable audio processing. The original optional `--guess-unavailable-listening` flag still controls whether guesses are permitted after audio genuinely fails. Audio has its own Google request/quota; it does not inherit the browser agent's provider failover.
+
+The adapter uses only source URLs found on media elements in the active page, open shadow roots or visible same-origin frames. It first reads through the page, then attempts anonymous Chrome CDP retrieval for HTTP(S) media that cannot be fetched through the page. No source URLs, signed query strings, cookies, password or account identifiers are included in the audio-model request. Bytes and transcriptions remain in process memory; the tool result contains the transcription. Explicit conversation logging can therefore retain that text. Repeated identical clips reuse a content-hash cache; the current tab, question and media source are checked before sending and after receiving. A changed context discards the result. Two failures per question block further audio retries.
+
+Limits: 12 MiB per file, five minutes when duration is known, 35 seconds retrieval and 65 seconds model timeout. Oversized, partial, silent, blocked or truncated results are not reported as successful listening. Standard audio files, MP4/WebM videos with audio, and fetchable Blob files are supported. DRM, MediaSource/live streams, URL-selected segments and players inside inaccessible cross-origin frames are not supported by this first implementation. It does not record system sound or provide a WASAPI/virtual-cable fallback. If the player has not loaded its source, the agent may use visible Play once and inspect again. No automatic replay loop or login recovery is triggered by a media failure.
+
+Diagnostics: look for `[AUDIO]` in `logs/<run>/session.log`: configuration availability, media number, byte count, MIME type, cache hit, completion, or bounded failure. A provider failure requires checking the chosen audio model, key and quota; it is not evidence that the audio was heard. Do not enable CDP wire logging to troubleshoot signed media URLs.
+
+Validation commands:
+
+```powershell
+uv run python -m unittest discover -s tests -q
+# With Playwright available to Node:
+node tests/dom_fixtures.cjs
+node tests/audio_fixtures.cjs
+```
+
+The new audio fixture uses only a local synthetic WAV and headless Chrome, testing full-byte retrieval without Play, Blob media, stale sources, size limits and the installed CDP streaming API. Provider tests mock Google and verify inline bytes, cleanup, truncation/silence handling, caching, changed tabs/questions and retry limits. No live TOEIC exercise or paid Google audio request has been validated by this implementation. `google-genai==1.65.0` is now an explicit dependency; this is the same version already pinned transitively by Browser Use, not an SDK upgrade.
+
+## October 3 live regression fixes
+
+The September 26 failure discarded the model's concrete Submit index and sent it back through the same unsuccessful automatic button search. Normal indexed Next/Submit clicks now retain their target after unit, answer and counter validation. Automatic discovery recognizes labeled controls beyond fixed IDs, removes nested wrapper duplicates and excludes covered controls. A changed question invalidates the old click. An unanswered-submission warning is cancelled immediately after a dispatched action when observed.
+
+Live testing also reproduced a separate unsupported legacy drag layout in Lesson 6 Test. It uses anonymous `.TTpanswerDiv.droptarget` blanks and `.wordBankTile` words. A placed word remains under the bank in DOM, changes to `.wordBankTilePlaced`, and is positioned over its blank. The adapter now identifies these blanks and confirms a placed word only when its rendered center belongs to exactly one target. Clicking a bank word, or merely seeing it disappear from the available bank, does not establish an answer. Test drag guidance no longer asks for Practice-only Check/Completed indicators.
+
+Validation on October 3: 90 Python tests and 29 offline Chromium DOM fixtures passed. Coverage includes indexed Submit with missing/duplicate automatic candidates, premature submission, missing answers, changed questions, cancellation, legacy drag success/no-op, and browser endpoint validation/reuse. Four bounded runs of the actual configured Gemini agent exercised login, notification dismissal, resumption, modern and legacy drag layouts, Next and final Submit. The final run (`logs/20261003-124312-648679`) confirmed both legacy blanks, advanced from question 3/4, submitted at 4/4, and reached the Lesson 6 result page. Earlier runs intentionally exposed the legacy-layout errors fixed above. The browser survived each stopped worker and subsequent runs reattached to the same tab without logging in again.
+
+These were bounded regression runs, not a full-unit completion audit or a test of every provider/fallback. Existing credentials, persistent profile and default run limits were retained; limits were overridden only in the test processes. Reusable UI rules are maintained in `TOEIC_BROWSER_AGENT.md`.
+
+## October 7: stopping after repeated radio selection
+
+**Current workflow override:** the user subsequently chose to skip Check Answer entirely. Radio recovery now directs the worker to remaining unanswered groups and then Next, without grading or correctness retries. The historical diagnosis below describes the earlier Check-based workflow.
+
+The supplied steps 79–82 and `logs/20261007-104119-175722/state.json` identify a deliberate no-progress stop in Unit 7, Lesson 4 Practice, task 5/5. The model repeatedly requested input `question-1_answer-2`. Screenshot capture timed out at 10:55:48, but Browser Use recovered enough to run step 82; the terminal reason at 10:55:50 was the harness's repetition guard, not the screenshot exception. A timeout stack trace alone is therefore not a diagnosis of the final stop. Other saved runs show different causes, including repeated unit locking, interruption, or model termination after another-unit navigation was refused.
+
+The harness now intercepts a click on an already-selected radio input (or its explicit label), confirms its live `checked` property on a settled page, and returns the current answer-group status without dispatching another click. `radioProgress` lists selected option IDs and unanswered groups. TOEIC's per-option names are grouped using its observed `question-N_answer-M` identity. Practice guidance points to the remaining groups and then Check Answer; Test guidance uses validated Next/Submit. Selected does not mean correct, and the tool never automatically checks, submits, reveals answers, or advances in this recovery branch. Different answers and checkbox toggles remain available.
+
+Duplicate-radio recovery has a separate six-request budget tied to actual answer/question state. Inspection, changing the browser index or a timer cannot reset it; changed answers/questions can. Repeated failure still stops with a specific explanation. `[RECOVERY] selected radio=...` logs the skipped duplicate and missing groups. `state.json` now includes `radio_recovery_attempts` and `last_stall` (action/control, location and counters). Generic no-progress stops also record their trigger counts. Screenshots remain enabled for questions that need visual information; no library files or timeout settings were changed for this patch.
+
+Validation uses the actual guarded-tool path with mocked browser/model operations, plus a local Chrome DOM fixture that confirms live radio properties without HTML `checked` attributes. Tests cover recovery, remaining-group guidance, bounded retries, changed questions, alternative answers and labels. The specific live Unit 7 page has not been re-run by this patch.
+
+## Answer then Next, without Check Answer
+
+The current user-selected Practice workflow is: enter every response, verify that the radio/text/dropdown/drag input actually took effect, then Next. Check Answer clicks are blocked by label or observed DOM metadata, including an icon nested inside `#CheckAnswer`. System Check, checkbox toggles and answer options containing the word "check" are not treated as grading buttons. See Answer remains forbidden.
+
+All active prompts, radio recovery and drag guidance follow this policy. A Practice drag requires actual answer tiles in every target; it no longer waits for the per-task Completed marker as a navigation prerequisite. Failed or ambiguous input still requires fixing. The worker does not redo entered responses because a correctness indicator is wrong. Test Next/final Submit and all-answer validation remain in place.
+
+Saved lesson/unit completion is still checked from the website. If a particular activity requires Check to record completion, the worker must report that limitation instead of overriding the user's choice or claiming completion. This change does not guarantee that every site activity can finish without grading. No new option or dependency is needed; restart the existing worker with `uv run python agent.py` to load the updated policy.

@@ -41,11 +41,19 @@ class InstalledAPI(unittest.TestCase):
     def test_custom_actions_have_visible_required_parameters(self):
         tree = ast.parse((ROOT / "exercise_tools.py").read_text(encoding="utf-8"))
         wanted = {"login_to_toeic": "reason", "lock_current_unit": "unit_title", "drag_and_drop": "source_description",
-                  "inspect_toeic": "reason", "return_to_lesson": "reason", "read_transcript": "reason"}
+                  "inspect_toeic": "reason", "return_to_lesson": "reason", "read_transcript": "reason", "listen_to_audio": "reason"}
         for node in ast.walk(tree):
             if isinstance(node, ast.AsyncFunctionDef) and node.name in wanted:
                 self.assertIn(wanted[node.name], [arg.arg for arg in node.args.args])
                 self.assertEqual(len(node.decorator_list), 1)
+
+    def test_passive_reader_network_methods_and_separate_client(self):
+        source = (ROOT / 'answer_data.py').read_text(encoding='utf-8')
+        self.assertNotIn('browser.cdp_client', source)
+        self.assertIn('client_factory or CDPClient', source)
+        network = PACKAGE.parent / 'cdp_use/cdp/network'
+        source = '\n'.join(path.read_text(encoding='utf-8') for path in network.glob('*.py'))
+        self.assertIn('getResponseBody', source)
 
 
 if __name__ == "__main__":

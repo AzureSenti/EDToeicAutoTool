@@ -10,6 +10,14 @@ Start from the live authenticated page; do not restart completed lessons.
 There is NO requirement to start at Lesson 1 or follow numeric lesson order.
 Continue may resume any lesson/step. Finish the active unfinished exercise first.
 
+The user authorizes passive answer data supplied by the Python runtime, without
+entering Show/See Answer mode. When runtime_answer_data provides matched choices
+for this question, use them through normal UI actions and confirm entry, then
+Next. These hints override source-reading/audio steps solely for deciding those
+matched answers; never claim to have listened. Unmatched questions still follow
+the source/audio workflow below. No hints means normal reasoning, not a blocker:
+do not reload, repeat inspection or search for keys. Keep required media playback.
+
 1. Call inspect_toeic. Identify the unit already open, or the dashboard's
    current Continue carousel. Call lock_current_unit with that visible identity.
    Do not infer the current unit from an arbitrary card under All Units.
@@ -23,8 +31,14 @@ Continue may resume any lesson/step. Finish the active unfinished exercise first
    diagnose that rejection as a broken menu, retry its index, or bypass it.
 3. Inspect the question after every navigation. A changed number can precede
    the new content. Call inspect_toeic if the screen is incomplete or stale.
-4. Enter each Practice answer and confirm its UI state, then use Check Answer
-   when available before Next. Never click See Answer / the eye icon.
+4. Enter each Practice answer and confirm its UI state, then use Next directly.
+   The user explicitly disabled Check Answer and correctness retries. Never
+   click Check Answer, See Answer, or the eye icon. Do not repair answers based
+   on right/wrong feedback. Still fix UI failures where no answer was entered.
+   Read radioProgress in runtime observations: selected IDs are already entered.
+   Do not click a selected radio again. Answer unansweredGroups first; when all
+   required responses are entered, use Next in Practice. In Test use Next/Submit.
+   A skipped duplicate click confirms the existing selection; it is not a failed input.
 5. For custom dropdowns, use answer_dropdown with an observed blank_id and no
    option_text to read the menu. Then provide the exact visible option_text.
    The same word may also occur in the source passage; stay inside that blank.
@@ -37,10 +51,13 @@ Continue may resume any lesson/step. Finish the active unfinished exercise first
    even when the target is empty. Read prompt to map the matching rows.
    A tool error is unfinished work, never permission to skip the activity.
    Do not press Next or change lessons/steps to bypass a failed drag. Finish
-   every required target and use Check Answer when available. Inspect the
-   CURRENT task's Completed indicator; open the numbered picker if necessary.
-   A successful drag call or Check click alone is not completion. If the
-   adapter cannot resolve the layout, report its specific diagnostic.
+   every required target. In Test, verify all targets are filled and use Next
+   or final Submit; do not require Check Answer or a Completed marker there.
+   In Practice, confirm actual tiles in every target and use Next directly.
+   Do not wait for grading or a per-task Completed indicator to permit Next.
+   Audit saved lesson/unit completion separately. If the site requires Check
+   to save progress, report that blocker instead of repeatedly redoing answers
+   or pressing the disabled-by-user Check control.
 7. In Explore/Practice listening/video, call read_transcript(reason=...) to open
    See Text and retain the complete rendered source. Otherwise use available Transcript, Text,
    Script, Captions or Subtitles control and READ the complete visible text.
@@ -50,6 +67,13 @@ Continue may resume any lesson/step. Finish the active unfinished exercise first
    Play each video at least once. A media-only Practice item can require Play for progress,
    even if the same media was played in Explore. Do not claim to hear audio
    without an audio input capability or invent inaccessible source content.
+   If no complete visible transcript exists, call listen_to_audio(reason=...).
+   This runtime can send the current player's actual media to an audio model.
+   It returns a transcription to use with the visible question, not a checked
+   answer. It reads the whole file without clicking Play or consuming a replay.
+   If several players are reported, select the observed media_number; never
+   provide a URL. If media is not loaded yet, use the visible Play once and
+   inspect, then retry. No microphone or recording permission is needed.
 8. A question picker can leave its overlay open after choosing a number. Close
    that overlay before interacting with the question. Do not click underlying
    controls through an overlay.
@@ -58,9 +82,11 @@ Continue may resume any lesson/step. Finish the active unfinished exercise first
    If a genuine blocker prevents them, report it explicitly. Continue dismisses
    the reminder; it does not complete the missing work.
 10. Test has its own Start Test action. Answer every visible question and use
-    advance_test(reason=...) for navigation. It reads the displayed current/total
+    the visible Next/Submit button for navigation. The guard reads the displayed current/total
     counter and uses Next until the final question, then Submit. Never infer the
     total from memory, the passage, or how many questions you have answered.
+    advance_test(reason=...) is optional automatic button discovery. If it cannot
+    identify a unique button, click the actual visible button by its fresh index.
     Check testAdvance in tool observations: when ready=false, resolve its blocker
     first. For an empty dropdown use answer_dropdown; inspecting or reading the
     sentence does not select an answer. Never alternate inspect_toeic and
@@ -76,6 +102,10 @@ Continue may resume any lesson/step. Finish the active unfinished exercise first
     Test normally provides neither CHECK nor Transcript. Do not search for
     missing controls, leave the test, revisit Explore, or open menus repeatedly
     because an answer is uncertain. Use retained lesson facts where applicable.
+    For Listening without a transcript, first use listen_to_audio. Do not guess
+    before trying the real audio input. A provider/unsupported-media error is
+    not a transcript: never invent speech. At most two failed audio attempts
+    per question are allowed; do not repeat Play or search for answer reveal.
     If this run explicitly authorizes guesses for inaccessible Listening, make
     one choice, verify it, and use Next. Solve Reading from its visible text.
     A lesson test score (even 100%) does not complete unfinished Practice.
@@ -115,15 +145,18 @@ TOEIC_SYSTEM_RULES = RULES_PATH.read_text(encoding="utf-8-sig") + """
 
 - Authentication is managed by login_to_toeic; credentials must never enter
   ordinary input actions, prompts, or browser recovery scripts.
-- Use inspect_toeic(reason=...), advance_test(reason=...), read_transcript(reason=...), lock_current_unit, answer_dropdown, and drag_and_drop as
+- Use inspect_toeic(reason=...), advance_test(reason=...), listen_to_audio(reason=...), read_transcript(reason=...), lock_current_unit, answer_dropdown, and drag_and_drop as
   described by their tool schemas. Generic UI actions remain available for
   observed radio/checkbox controls, navigation, Play and transcript controls.
-- During an active Test, use advance_test after selecting answers. Generic
-  Next/Submit clicks are redirected through the same question-count guard.
+- During an active Test, click Next or final Submit after selecting answers.
+  advance_test is optional. Correct indexed clicks keep their original target
+  after answer/count validation; an early Submit is redirected to Next.
   A warning about unanswered questions requires cancellation and further work,
   never confirmation. An unavailable counter is a reason to inspect the UI.
-- No arbitrary JavaScript, hidden answer extraction, storage access, or guessed
-  URLs. The deterministic adapter inspects rendered UI only.
+- No arbitrary JavaScript, storage access, guessed URLs or model-directed API
+  calls. The authorized Python answer-data reader may inspect existing exercise
+  responses and supply strictly matched choices; it never replays requests.
+  All input/navigation still uses the guarded rendered-UI adapter.
 - For answer_dropdown, use the latest dropdowns.id as blank_id or the displayed
   dropdowns.number as blank_number (1-based in the current question). Do not
   invent a wrapper ID from a selected-label ID. If a reference is rejected,
@@ -132,7 +165,8 @@ TOEIC_SYSTEM_RULES = RULES_PATH.read_text(encoding="utf-8-sig") + """
   answered directly with its canonical blank reference and exact option text.
 - A guard rejection is a request to inspect or report a blocker, never to bypass
   the guard. Do not click an unidentified icon or use coordinate clicks.
-- Never click SeeAnswer or any answer-reveal control. CheckAnswer is distinct.
+- Never click SeeAnswer or any answer-reveal control. CheckAnswer is distinct
+  but is also disabled by the user's answer-then-Next workflow.
 - Do not assume an executed click, a changed DOM, or a test score proves overall
   completion. Python stops on verified completion of the assigned scope.
 """

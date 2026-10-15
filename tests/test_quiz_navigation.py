@@ -6,10 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from exercise_tools import build_tools
-from quiz_navigation import advance_decision
+from quiz_navigation import advance_decision, select_navigation_control
 from run_state import RunState
 from settings import Settings
-from ui_state import observation
+from ui_state import observation, resume_guidance
 
 
 def question(current=1, total=5, selected='orders'):
@@ -24,6 +24,24 @@ def question(current=1, total=5, selected='orders'):
 
 
 class NavigationTests(unittest.TestCase):
+    def test_drag_test_uses_test_guidance_not_practice_completion(self):
+        snapshot = question()
+        snapshot['site']['dragActivity'] = {'active': True}
+        guidance = resume_guidance(snapshot)
+        self.assertEqual(guidance['mode'], 'test')
+        self.assertNotIn('confirm Completed', guidance['instruction'])
+
+    def test_control_selection_prefers_main_and_ignores_covered(self):
+        snapshot = question(5)
+        controls = snapshot['site']['testNavigation']['controls']
+        controls.extend([
+            dict(kind='submit', label='Submit', region='main', reachable=False),
+            dict(kind='submit', label='Submit', region='main', reachable=True, id='final'),
+        ])
+        self.assertEqual(select_navigation_control(snapshot, 'submit')[0]['id'], 'final')
+        controls.append(dict(kind='submit', label='Submit', region='main', reachable=True))
+        self.assertIsNone(select_navigation_control(snapshot, 'submit')[0])
+
     def test_next_despite_early_submit_button(self):
         self.assertEqual(advance_decision(question()), ('next', None))
 
@@ -109,6 +127,7 @@ class NavigationToolTests(unittest.IsolatedAsyncioTestCase):
         self.state = RunState(unit='Unit 5')
         self.snapshot = question()
         self.browser = SimpleNamespace(get_current_page=AsyncMock(return_value=object()))
+        self.browser.get_element_by_index = AsyncMock(return_value=object())
         self.flow = SimpleNamespace(pending=False, observe=AsyncMock(side_effect=lambda *a, **kw: copy.deepcopy(self.snapshot)))
         module = SimpleNamespace(Tools=FakeTools, BrowserSession=object, ActionResult=Result)
         with patch.dict('sys.modules', {'browser_use': module}):
@@ -121,6 +140,13 @@ class NavigationToolTests(unittest.IsolatedAsyncioTestCase):
         patcher = patch('exercise_tools.click_observed_control', AsyncMock())
         self.click = patcher.start()
         self.addCleanup(patcher.stop)
+        self.direct_click = AsyncMock(return_value=Result())
+        self.tools.actions['click'] = self.direct_click
+        for name, value in [('control_description', ('Submit', 'button Submit', 'button')),
+                            ('navigation_identity', '')]:
+            patcher = patch('exercise_tools.' + name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     async def act(self, name, **params):
         action = SimpleNamespace(model_dump=lambda **kw: {name: params})
@@ -152,18 +178,116 @@ class NavigationToolTests(unittest.IsolatedAsyncioTestCase):
         self.click.assert_awaited_once()
         self.assertEqual(self.click.call_args.args[-1]['kind'], 'next')
 
-    async def test_missing_navigation_control_uses_same_bounded_recovery(self):
+    async def test_missing_auto_control_allows_direct_click_recovery(self):
+        self.snapshot = question(5)
         self.snapshot['site']['testNavigation']['controls'] = []
         for _ in range(3):
             result = await self.act('advance_test', reason='Go next')
-        self.assertTrue(result.is_done)
+        self.assertFalse(result.is_done)
+        self.assertIn('directly', result.error)
+        self.assertEqual(self.state.test_advance_rejections, 0)
+        result = await self.act('click', index=6268)
+        self.assertIsNone(result.error)
+        self.direct_click.assert_awaited_once()
         self.click.assert_not_awaited()
+
+    async def test_direct_submit_ignores_duplicate_auto_candidates(self):
+        self.snapshot = question(5)
+        controls = self.snapshot['site']['testNavigation']['controls']
+        controls.append(copy.deepcopy(controls[-1]))
+        result = await self.act('click', index=6268)
+        self.assertIsNone(result.error)
+        self.direct_click.assert_awaited_once()
+        self.click.assert_not_awaited()
+
+    async def test_direct_submit_still_requires_answers_and_counter(self):
+        for snapshot in [question(5, selected=''), question(total=None)]:
+            self.snapshot = snapshot
+            result = await self.act('click', index=6268)
+            self.assertIsNotNone(result.error)
+        self.direct_click.assert_not_awaited()
+        self.click.assert_not_awaited()
+
+    async def test_early_direct_submit_chooses_next(self):
+        result = await self.act('click', index=6268)
+        self.assertIn('Used Next', result.extracted_content)
+        self.direct_click.assert_not_awaited()
+        self.click.assert_awaited_once()
+        self.assertEqual(self.click.call_args.args[-1]['kind'], 'next')
+
+    async def test_changed_question_discards_old_button_index(self):
+        self.snapshot = question(5)
+        with patch('exercise_tools.settled_snapshot', AsyncMock(return_value=question(4))):
+            result = await self.act('click', index=6268)
+        self.assertIn('changed before', result.error)
+        self.direct_click.assert_not_awaited()
+
+    async def test_direct_submit_does_not_bypass_unanswered_picker(self):
+        self.snapshot = question(5)
+        self.snapshot['site']['testNavigation']['pager'] = [{'number': 2, 'unanswered': True}]
+        result = await self.act('click', index=6268)
+        self.assertIn('unanswered items: 2', result.error)
+        self.direct_click.assert_not_awaited()
 
     async def test_unit_lock_still_required(self):
         self.state.unit = None
         result = await self.act('advance_test', reason='Go next')
         self.assertIn('Lock', result.error)
         self.click.assert_not_awaited()
+
+    async def test_direct_submit_requires_unit_lock(self):
+        self.snapshot = question(5)
+        self.state.unit = None
+        result = await self.act('click', index=6268)
+        self.assertIn('Lock', result.error)
+        self.direct_click.assert_not_awaited()
+
+    async def test_legacy_drag_uses_dom_id_and_confirms_rendered_placement(self):
+        await self.legacy_drag_case(placed=True)
+
+    async def test_legacy_no_op_drag_remains_unanswered(self):
+        await self.legacy_drag_case(placed=False)
+
+    async def legacy_drag_case(self, placed):
+        self.snapshot = question(3)
+        site = self.snapshot['site']
+        site['dropdowns'] = []
+        site['dropZones'] = [{'id': 'dropzone:1', 'domId': '', 'selector': '#target', 'items': [], 'text': ''}]
+        site['bankTiles'] = [{'id': '', 'key': '#bank', 'selector': '#bank', 'text': 'would go'}]
+        site['dragActivity'] = {'active': True, 'frame': False, 'totalTargets': 1, 'filledTargets': 0}
+        source = SimpleNamespace(evaluate=AsyncMock(return_value='would go'))
+        target = SimpleNamespace(evaluate=AsyncMock(side_effect=lambda script: '' if script == '() => this.id' else 'False'))
+
+        async def drag(*args):
+            if placed:
+                site['dropZones'][0].update(items=[{'text': 'would go'}], text='would go')
+                site['bankTiles'] = []
+                site['dragActivity']['filledTargets'] = 1
+
+        with patch('exercise_tools.visible_elements', AsyncMock(side_effect=lambda page, selector: [source if selector == '#bank' else target])), \
+             patch('exercise_tools.physical_drag', AsyncMock(side_effect=drag)) as physical:
+            result = await self.act('drag_and_drop', source_description='would go', target_description='dropzone:1')
+        physical.assert_awaited_once()
+        if placed:
+            self.assertIsNone(result.error)
+            self.assertIn('No Check/Completed indicator is required in Test', result.extracted_content)
+            self.assertEqual(advance_decision(self.snapshot), ('next', None))
+        else:
+            self.assertIn('no matching answer tile', result.error)
+            self.assertIn('drop zone', advance_decision(self.snapshot)[1])
+
+    async def test_direct_submit_cancels_incomplete_warning_immediately(self):
+        self.snapshot = question(5)
+        warning = copy.deepcopy(self.snapshot)
+        warning['site']['incompleteSubmission'] = {
+            'text': 'You have not answered all questions',
+            'cancel': {'id': 'btnCancel', 'label': 'Cancel', 'tag': 'button'}}
+        self.flow.observe.side_effect = [warning, copy.deepcopy(self.snapshot)]
+        result = await self.act('click', index=6268)
+        self.assertIn('Cancelled premature submission', result.extracted_content)
+        self.direct_click.assert_awaited_once()
+        self.click.assert_awaited_once()
+        self.assertEqual(self.click.call_args.args[-1]['id'], 'btnCancel')
 
     async def test_final_question_selects_submit(self):
         self.snapshot = question(5)

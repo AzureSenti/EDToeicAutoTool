@@ -5,7 +5,7 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from quiz_navigation import advance_decision, advance_progress, navigation_intent
+from quiz_navigation import advance_decision, advance_progress, navigation_intent, question_range
 from drag_state import drag_context, leaves_drag_activity, placement_problem, placement_signature
 
 
@@ -41,6 +41,17 @@ def forbidden_control(label):
     return None
 
 
+def check_answer_control(label, metadata=''):
+    identity = re.sub(r'([a-z])([A-Z])', r'\1 \2', metadata)
+    identity = re.sub(r'[_-]+', ' ', identity)
+    return bool(re.search(r'\bcheck\s+answers?\b', identity, re.I) or
+                re.fullmatch(r'\s*check(?:\s*answers?)?(?:\s+Unit\s+\d+)?\s*', label, re.I))
+
+
+SKIP_CHECK_MESSAGE = ('Check Answer is disabled by the user. Confirm all responses are entered, then use Next. '
+                      'Do not grade answers or retry them because of correctness feedback.')
+
+
 def test_in_progress(snapshot):
     site = snapshot.get('site', {})
     popup = site.get('unitTestPage') or {}
@@ -54,6 +65,14 @@ def source_key(snapshot):
     return normalized(site.get('unit', '')) + '|' + normalized(site.get('lesson', ''))
 
 
+def audio_context(snapshot):
+    site = snapshot.get('site', {})
+    popup = site.get('unitTestPage') or {}
+    return json.dumps([snapshot.get('target_id'), site.get('unit') or popup.get('unit'),
+                       site.get('lesson'), site.get('step'), site.get('question'),
+                       question_range(snapshot), site.get('questionText')], ensure_ascii=False)
+
+
 @dataclass
 class RunState:
     unit: str | None = None
@@ -63,9 +82,12 @@ class RunState:
     evidence: str = ""
     include_unit_test: bool = True
     source_text: dict[str, str] = field(default_factory=dict, repr=False)
-    drag_completed: dict[tuple, str] = field(default_factory=dict, repr=False)
+    audio_text: dict[str, str] = field(default_factory=dict, repr=False)
     guard_rejections: int = 0
     test_advance_rejections: int = 0
+    radio_recovery_attempts: int = 0
+    last_stall: dict = field(default_factory=dict)
+    _radio_recovery_progress: str | None = field(default=None, repr=False)
     _test_progress: str | None = field(default=None, repr=False)
     _guard_progress: tuple | None = field(default=None, repr=False)
     _last: tuple | None = field(default=None, repr=False)
@@ -104,16 +126,6 @@ class RunState:
         if len(units) == 1 and not same_unit(self.unit, units[0]):
             self.stop("blocked", "The visible unit changed. Stopped before any further exercise interaction")
             return
-        context = drag_context(snapshot)
-        if context:
-            signature = placement_signature(snapshot)
-            if self.drag_completed.get(context) != signature:
-                self.drag_completed.pop(context, None)
-            progress = snapshot['site']['dragActivity'].get('taskProgress')
-            if progress == 'completed' and not placement_problem(snapshot):
-                self.drag_completed[context] = signature
-            elif progress == 'incomplete':
-                self.drag_completed.pop(context, None)
         evidence = self.completion_evidence(snapshot)
         if evidence:
             self.evidence = evidence
@@ -155,15 +167,8 @@ class RunState:
         context = drag_context(snapshot)
         if not context:
             return None
-        problem = placement_problem(snapshot)
-        if problem:
-            return problem
-        if self.drag_completed.get(context) != placement_signature(snapshot):
-            return ('All targets contain tiles, but this drag task has no confirmed Completed indicator. '
-                    'Use Check Answer if available, then open the numbered question picker and inspect the CURRENT task. '
-                    'It must show Completed before leaving; close the picker after inspection. '
-                    'A Check click or successful drag call alone does not complete the task.')
-        return None
+        # The user chose answer -> Next. Placement remains required, grading is not.
+        return placement_problem(snapshot)
 
     def recover_drag_navigation(self, snapshot):
         """Bound rejected navigation separately from dispatched actions.
@@ -201,6 +206,8 @@ class RunState:
         if snapshot.get("login") or snapshot.get("conflict"):
             if name != "login_to_toeic":
                 return "Authentication is required. Only the deterministic login tool may interact with this page"
+        if name == 'click' and control_type not in {'radio', 'checkbox', 'text'} and check_answer_control(label, metadata):
+            return SKIP_CHECK_MESSAGE
         if name == "done" and params.get("success", True):
             return "Unit completion has not been verified. Continue the current unit or report a blocked result"
         site = snapshot.get('site', {})
@@ -220,13 +227,16 @@ class RunState:
                 return "Test uses answer, Next, Submit. CHECK and transcript are not required"
             intent = navigation_intent(label) if name == 'click' else None
             if intent or name == 'advance_test':
+                if not self.unit:
+                    return "Lock the visible current unit before advancing a Test"
                 kind, problem = advance_decision(snapshot)
                 if problem:
                     return problem
                 if intent and intent != kind:
                     return "The visible question counter requires " + kind.title() + ". Use advance_test instead of guessing a navigation button"
         elif name == 'click' and re.search(r'\b(next|start test)\b', label, re.I):
-            if site.get('transcript', {}).get('available') and source_key(snapshot) not in self.source_text:
+            if (site.get('transcript', {}).get('available') and source_key(snapshot) not in self.source_text
+                    and audio_context(snapshot) not in self.audio_text):
                 return "Read the available lesson transcript with read_transcript before advancing; playback alone is insufficient"
         if name in {"click", "input", "select_dropdown", "drag_and_drop", "answer_dropdown"}:
             problem = forbidden_control(label)
@@ -244,6 +254,27 @@ class RunState:
                 return "This control has no identifying text/metadata; do not click an unidentified icon"
         return None
 
+    def recover_selected_radio(self, snapshot, radio_id):
+        progress = hashlib.sha256(json.dumps([snapshot.get('target_id'), advance_progress(snapshot)],
+                                            sort_keys=True).encode()).hexdigest()
+        if progress != self._radio_recovery_progress:
+            self.radio_recovery_attempts = 0
+        self._radio_recovery_progress = progress
+        self.radio_recovery_attempts += 1
+        self.last_stall = {'kind': 'already_selected_radio', 'control_id': radio_id,
+                           'recovery_attempts': self.radio_recovery_attempts,
+                           **self.activity_location(snapshot)}
+        if self.radio_recovery_attempts >= 6:
+            self.stop('blocked', 'The agent requested already-selected radio answers 6 times without answer/question progress '
+                      'despite recovery guidance. Last control: ' + radio_id + '. '
+                      'Inspect unanswered radio groups, then use Next without Check; the repeated click was not executed.')
+        return self.radio_recovery_attempts
+
+    @staticmethod
+    def activity_location(snapshot):
+        site = snapshot.get('site', {})
+        return {key: site.get(key) for key in ('lesson', 'step', 'question')}
+
     def track_action(self, name, params, snapshot, label=""):
         fingerprint = hashlib.sha256(json.dumps({k: snapshot.get(k) for k in
             ("url", "text", "units", "scroll", "checked", "site")}, sort_keys=True).encode()).hexdigest()
@@ -254,7 +285,12 @@ class RunState:
         self._unchanged = self._unchanged + 1 if fingerprint == self._fingerprint else 1
         self._last, self._fingerprint = signature, fingerprint
         if self._repeats >= 3 or self._unchanged >= 12:
-            self.stop("blocked", "Repeated actions made no observable progress; inspect the browser before resuming")
+            self.last_stall = {'kind': 'no_observable_progress', 'action': name,
+                               'consecutive_repeats': self._repeats, 'unchanged_actions': self._unchanged,
+                               **self.activity_location(snapshot)}
+            self.stop("blocked", f"Repeated actions made no observable progress: action={name}, "
+                      f"same_action={self._repeats}, unchanged_actions={self._unchanged}; "
+                      "inspect last_stall in state.json before resuming")
             return self.reason
         return None
 
@@ -264,7 +300,9 @@ class RunState:
 
     def save(self, path, redactor):
         data = {k: redactor(getattr(self, k)) if isinstance(getattr(self, k), str) else getattr(self, k)
-                for k in ("unit", "status", "reason", "steps", "evidence", "include_unit_test", "guard_rejections", "test_advance_rejections")}
+                for k in ("unit", "status", "reason", "steps", "evidence", "include_unit_test", "guard_rejections", "test_advance_rejections", "radio_recovery_attempts")}
+        data['last_stall'] = {key: redactor(value) if isinstance(value, str) else value
+                              for key, value in self.last_stall.items()}
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         temporary.replace(path)

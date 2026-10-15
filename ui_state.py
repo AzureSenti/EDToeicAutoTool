@@ -6,7 +6,7 @@ import re
 import time
 
 from authentication import inspect_page
-from quiz_navigation import advance_decision
+from quiz_navigation import advance_decision, radio_progress, select_navigation_control
 
 
 def content_key(snapshot):
@@ -76,15 +76,16 @@ def resume_guidance(snapshot):
         mode, instruction = 'test', 'Cancel the unanswered-questions warning and finish the active Test; do not confirm submission.'
     elif site.get('testScore'):
         mode, instruction = 'result', 'Inspect remaining lesson statuses after this Test result; do not restart completed lessons.'
-    elif (site.get('dragActivity') or {}).get('active'):
+    elif ((site.get('dragActivity') or {}).get('active') and not popup.get('question')
+          and 'test' not in site.get('step', '').casefold()):
         mode, instruction = 'drag', (
             'Resume this CURRENT drag activity. Read dropZones.prompt and bankTiles, then use drag_and_drop. '
-            'Finish its required targets and confirm Completed before leaving. '
+            'Fill every required target, confirm actual placement, then use Next without Check. '
             'Do not switch to Lesson 1 just because it is first in an old plan.')
     elif popup.get('question') or (site.get('learning') and 'test' in site.get('step', '').casefold()):
         mode, instruction = 'test', (
             'Continue the active Test; if its introduction is shown, use the visible Start Test control. '
-            'Answer each visible question and then use advance_test. Do not restart the lesson order.')
+            'Answer each visible question, then click Next or final Submit. advance_test is optional. Do not restart the lesson order.')
         _, problem = advance_decision(snapshot)
         if problem:
             instruction += ' Before requesting navigation: ' + problem
@@ -108,22 +109,32 @@ def observation(snapshot):
         "testNavigation", "incompleteSubmission",
     )}
     result['resumeGuidance'] = resume_guidance(snapshot)
+    radios = radio_progress(snapshot)
+    if radios['groups'] or radios['unknownControls']:
+        result['radioProgress'] = radios
     is_test = bool(site.get('unitTestPage')) or 'test' in site.get('step', '').casefold()
     if is_test and not site.get('testScore'):
         kind, problem = advance_decision(snapshot)
         result['testAdvance'] = {'ready': not bool(problem), 'action': kind, 'blocker': problem}
+        if kind and not problem:
+            control, control_problem = select_navigation_control(snapshot, kind)
+            result['testAdvance'].update(automaticControlReady=bool(control), controlBlocker=control_problem)
     result['interactionPolicy'] = (
-        'TEST: Answer every visible question, verify selection, then call advance_test. '
+        'TEST: Answer every visible question, verify selection, then click the visible Next or final Submit button. '
         'If testAdvance.ready is false, resolve its blocker first. Reading the question or calling inspect_toeic does not enter an answer. '
-        'The tool chooses Next/Submit using the rendered current/total question count. '
+        'advance_test is optional. If automaticControlReady=false, use a current button index instead of repeating that tool. '
+        'Both paths check the rendered current/total question count. '
         'A visible Submit button does not mean this is the final question. Never infer the total from memory. '
         'If the site warns that questions are unanswered, cancel the warning and finish them; never confirm Submit. '
-        'No CHECK or transcript is expected here. For unavailable Listening use a guess only when the run authorizes it. '
+        'No CHECK or transcript button is expected here. Use listen_to_audio for actual Listening input. '
+        'For unavailable Listening use a guess only when the run authorizes it. '
         'Do not leave/restart the test because an answer is uncertain.' if is_test else
         'LESSON: For media, open the available Transcript/Text/Script control, read it fully and retain facts before Next. '
-        'Playback alone does not provide source comprehension. In Practice answer, CHECK when available, then Next. '
+        'If no complete transcript exists, use listen_to_audio; it does not require a microphone. '
+        'Playback alone does not provide source comprehension. In Practice enter every answer, confirm entry, then Next. '
+        'Never click Check Answer or retry answers because of correctness feedback. '
         'For drag tasks, dropZones.items are entered tiles; display/prompt may be definitions in EMPTY targets. '
-        'After filling targets and checking, inspect the current task Completed indicator in the numbered picker. '
+        'After all targets contain answer tiles, use Next without grading; audit lesson completion separately. '
         'A failed/ambiguous drag is unfinished work: never bypass it with Next or a lesson/step change.')
     return json.dumps(result, ensure_ascii=False, separators=(',', ':'))
 

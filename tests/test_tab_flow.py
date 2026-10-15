@@ -231,6 +231,34 @@ class TranscriptToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('no rendered text', result.error)
         self.assertFalse(self.state.source_text)
 
+    async def test_listening_tool_allowed_in_test_and_returns_transcription_without_click(self):
+        self.snap['site']['step'] = 'Step 3: Test'
+        with patch('exercise_tools.settled_snapshot', AsyncMock(return_value=self.snap)), \
+                patch('exercise_tools.ListeningService.listen', AsyncMock(return_value='Meeting at nine.')) as listen:
+            result = await self.tools.actions['listen_to_audio']('No transcript in Test', self.browser)
+        listen.assert_awaited_once()
+        self.assertIn('Meeting at nine', result.extracted_content)
+        self.assertIn('Select an answer separately', result.extracted_content)
+        self.control.click.assert_not_awaited()
+
+    async def test_listening_tool_does_not_read_login_page_or_unlocked_unit(self):
+        for locked, authenticated in [(False, True), (True, False)]:
+            self.state.unit = 'Unit 5' if locked else None
+            self.snap['authenticated'] = authenticated
+            with patch('exercise_tools.settled_snapshot', AsyncMock(return_value=self.snap)), \
+                    patch('exercise_tools.ListeningService.listen', AsyncMock()) as listen:
+                result = await self.tools.actions['listen_to_audio']('Listen', self.browser)
+            self.assertIn('Lock the authenticated', result.error)
+            listen.assert_not_awaited()
+
+    async def test_speaking_still_excluded_from_listening_tool(self):
+        self.snap['site']['lessons'] = [{'current': True, 'skill': 'Speaking'}]
+        with patch('exercise_tools.settled_snapshot', AsyncMock(return_value=self.snap)), \
+                patch('exercise_tools.ListeningService.listen', AsyncMock()) as listen:
+            result = await self.tools.actions['listen_to_audio']('Listen', self.browser)
+        self.assertIn('Speaking is still excluded', result.error)
+        listen.assert_not_awaited()
+
 
 if __name__ == '__main__':
     unittest.main()

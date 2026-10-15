@@ -40,6 +40,10 @@ class Settings:
     min_step_interval: float = 10
     tool_examples: bool = False
     browser_executable: str = ''
+    audio_enabled: bool = True
+    answer_data_enabled: bool = True
+    audio_model: str = ''
+    audio_api_key: str = field(default='', repr=False)
     primary_llm: ModelConfig | None = field(default=None, repr=False)
     fallback_llm: ModelConfig | None = field(default=None, repr=False)
     # This is a credential-release policy, NOT a browser navigation whitelist.
@@ -82,6 +86,10 @@ class Settings:
             min_step_interval=float(os.getenv("TOEIC_MIN_STEP_INTERVAL", "10")),
             tool_examples=os.getenv("TOEIC_TOOL_EXAMPLES", "0") == "1",
             browser_executable=os.getenv('TOEIC_BROWSER_EXECUTABLE', '').strip(),
+            audio_enabled=os.getenv('TOEIC_AUDIO_ENABLED', '1') != '0',
+            answer_data_enabled=os.getenv('TOEIC_ANSWER_DATA_ENABLED', '1') != '0',
+            audio_model=os.getenv('TOEIC_AUDIO_MODEL', '').strip(),
+            audio_api_key=(os.getenv('TOEIC_AUDIO_API_KEY') or os.getenv('GOOGLE_API_KEY', '')).strip(),
             credential_origins=origins,
         )
         if min(settings.login_timeout, settings.transition_timeout, settings.max_logins, settings.max_steps, settings.max_minutes) <= 0:
@@ -104,10 +112,16 @@ class Settings:
             fallback = ModelConfig("google", self.fallback_model, self.api_key)
         return primary, fallback
 
+    def audio_config(self):
+        primary, fallback = self.model_configs()
+        google = next((config for config in (primary, fallback) if config and config.provider == 'google'), None)
+        return (self.audio_model or (google.model if google else ''),
+                self.audio_api_key or (google.api_key if google else ''))
+
     def secrets(self):
         primary, fallback = self.model_configs()
         return (self.username, self.password, self.api_key, primary.api_key,
-                fallback.api_key if fallback else "")
+                fallback.api_key if fallback else "", self.audio_api_key)
 
     def dom_options(self):
         return {"origins": list(self.credential_origins), "unitSelector": self.unit_selector,

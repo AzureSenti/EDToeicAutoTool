@@ -7,8 +7,9 @@ import re
 from authentication import inspect_page
 from drag_state import clean_text, drag_context, leaves_drag_activity
 from dropdown_state import dropdown_context, resolve_dropdown, same_dropdown
-from quiz_navigation import advance_decision, navigation_intent, question_range
-from run_state import forbidden_control, same_unit, source_key, test_in_progress
+from listening import ListeningError, ListeningService, audio_context
+from quiz_navigation import advance_decision, navigation_intent, question_range, radio_progress, select_navigation_control
+from run_state import SKIP_CHECK_MESSAGE, check_answer_control, forbidden_control, same_unit, source_key, test_in_progress
 from ui_state import content_key, id_selector, observation, settled_snapshot, visible_elements
 
 
@@ -95,9 +96,41 @@ def navigation_identity(node):
     return ''
 
 
+def selected_radio_id(node, snapshot):
+    """Match a concrete input/label to live checked properties, never HTML attributes."""
+    attrs = getattr(node, 'attributes', {})
+    tag = getattr(node, 'tag_name', '').lower()
+    identifier = (attrs.get('id') if tag == 'input' and attrs.get('type', '').lower() == 'radio'
+                  else attrs.get('for') if tag == 'label' else None)
+    if not identifier:
+        return None
+    matches = [item for item in snapshot.get('site', {}).get('inputs', []) if item.get('id') == identifier]
+    if len(matches) == 1 and matches[0].get('type') == 'radio' and matches[0].get('checked') is True:
+        return identifier
+    return None
+
+
 async def click_observed_control(browser, page, settings, snapshot, control):
     """Resolve a fresh DOM node, including iframe nodes, then use a real click."""
     from browser_use.browser.events import ClickElementEvent
+
+    if control.get('selector'):
+        fresh = await inspect_page(page, settings)
+        if content_key(fresh) != content_key(snapshot) or fresh.get('target_id') != snapshot.get('target_id'):
+            raise ValueError('The question changed before navigation. Inspect it again.')
+        elements = await visible_elements(page, control['selector'])
+        if len(elements) != 1:
+            raise ValueError('The navigation button changed. Use its current browser index.')
+        available = await elements[0].evaluate('''() => {
+            const r = this.getBoundingClientRect();
+            const hit = this.ownerDocument.elementFromPoint(r.left + r.width/2, r.top + r.height/2);
+            return !this.disabled && this.getAttribute('aria-disabled') !== 'true' &&
+                !!hit && (hit === this || this.contains(hit));
+        }''')
+        if str(available).casefold() != 'true':
+            raise ValueError('The navigation button is covered or disabled. Close the overlay before clicking.')
+        await elements[0].click()
+        return
 
     summary = await browser.get_browser_state_summary(include_screenshot=False, cached=False)
     selector_map = summary.dom_state.selector_map if summary.dom_state else {}
@@ -183,6 +216,8 @@ async def physical_drag(browser, page, source, target, mode="smooth"):
 def build_tools(settings, auth, state, llm, logger, tab_flow):
     from browser_use import ActionResult, BrowserSession, Tools
 
+    listening = ListeningService(settings, state, logger)
+
     def terminal():
         return ActionResult(is_done=True, success=state.status == "completed", extracted_content=state.reason)
 
@@ -190,10 +225,13 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
         result = observation(snapshot)
         if drag_context(snapshot):
             problem = state.drag_progress_problem(snapshot)
-            result += '\nDrag task: ' + (problem or 'Entered tiles and the current task Completed indicator are confirmed; navigation is allowed.')
+            result += '\nDrag task: ' + (problem or 'Every target contains an answer tile; use Next without Check. Unit completion still requires site evidence.')
         source = state.source_text.get(source_key(snapshot))
         if source:
             result += '\nPreviously read source for this lesson:\n' + source
+        audio = state.audio_text.get(audio_context(snapshot))
+        if audio:
+            result += '\nAudio-model transcription for this question (may contain recognition errors):\n' + audio
         return result
 
     def observed_result(snapshot, note='Inspected the current rendered TOEIC state.', *, memory=None):
@@ -255,18 +293,18 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
         problem = state.admit('advance_test', {}, snapshot) or problem
         if problem:
             return rejected_test_advance(snapshot, problem)
-        controls = [c for c in (snapshot['site'].get('testNavigation') or {}).get('controls', []) if c.get('kind') == kind]
-        # Prefer the normal bottom Next/Submit over the numbered picker toolbar.
-        preferred = [c for c in controls if c.get('id') == 'learning__nextItem']
-        controls = preferred or controls
-        if len(controls) != 1:
-            return rejected_test_advance(snapshot, f'No unique visible {kind.title()} control is confirmed. Inspect or close the question picker overlay; do not guess a different button.')
+        control, control_problem = select_navigation_control(snapshot, kind)
+        if control_problem:
+            logger.warning('[TEST] automatic control unresolved; kind=%s; candidates=%s',
+                           kind, (snapshot['site'].get('testNavigation') or {}).get('controls', []))
+            return ActionResult(error=control_problem, extracted_content=describe(snapshot),
+                                include_extracted_content_only_once=True)
         if state.track_action('advance_test', {'kind': kind}, snapshot, kind):
             return terminal()
-        logger.info('[TEST] current/end/total=%s; navigation=%s; control=%s', question_range(snapshot), kind, controls[0].get('id') or controls[0]['label'])
+        logger.info('[TEST] current/end/total=%s; navigation=%s; control=%s', question_range(snapshot), kind, control.get('id') or control['label'])
         try:
             async with asyncio.timeout(25):
-                await click_observed_control(browser, page, settings, snapshot, controls[0])
+                await click_observed_control(browser, page, settings, snapshot, control)
             updated = await tab_flow.observe(browser, previous_snapshot=snapshot, timeout=15)
         except ValueError as exc:
             return rejected_test_advance(snapshot, str(exc))
@@ -320,11 +358,33 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                     return await advance_current_test(browser_session)
                 if (name == 'click' and test_in_progress(snapshot)
                         and navigation_intent(label, metadata) and not forbidden_control(metadata)):
-                    # A premature Submit proposal becomes the correct Next action
-                    # after rechecking the count and current answer, not an error loop.
-                    logger.info('[TEST] model navigation proposal=%s; delegating to question-count guard', label or metadata)
-                    return await advance_current_test(browser_session)
-                blocked = forbidden_control(metadata) or state.admit(name, params, snapshot, label, control_type, nav_identity)
+                    settled = await settled_snapshot(page, settings)
+                    if (settled.get('target_id') != snapshot.get('target_id') or
+                            content_key(settled) != content_key(snapshot)):
+                        return ActionResult(error='The Test screen changed before the click. Inspect the current question and use a fresh button index.',
+                                            extracted_content=describe(settled), include_extracted_content_only_once=True)
+                    snapshot = settled
+                    state.observe(snapshot)
+                    if state.status != 'running':
+                        return terminal()
+                    if snapshot.get('site', {}).get('incompleteSubmission'):
+                        return await recover_incomplete_submission(browser_session, page, snapshot)
+                    kind, problem = advance_decision(snapshot)
+                    problem = state.admit('advance_test', {}, snapshot) or problem
+                    if problem:
+                        return rejected_test_advance(snapshot, problem)
+                    proposed = navigation_intent(label, metadata)
+                    if proposed != kind:
+                        logger.info('[TEST] requested=%s but count=%s requires=%s; choosing correct navigation',
+                                    proposed, question_range(snapshot), kind)
+                        return await advance_current_test(browser_session)
+                    # Preserve a concrete, correctly identified button. Auto
+                    # discovery need not identify that same button a second time.
+                    logger.info('[TEST] direct %s accepted; count=%s; index=%s', kind, question_range(snapshot), params['index'])
+                blocked = forbidden_control(metadata) or (
+                    SKIP_CHECK_MESSAGE if name == 'click' and control_type not in {'radio', 'checkbox', 'text'}
+                    and check_answer_control(label, metadata) else None
+                ) or state.admit(name, params, snapshot, label, control_type, nav_identity)
                 if not blocked and test_in_progress(snapshot) and name == 'click' and re.search(
                         r'learning__dropDown(?:Li|ListTitleW|List_item)|sitemenu__', metadata):
                     blocked = 'Finish the active Test using Next/Submit; do not exit through the lesson/step menu'
@@ -356,6 +416,28 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                                 + updated.get('site', {}).get('step', '') + '; do not restart at Lesson 1.',
                             metadata={'guard_rejected': True, 'recovery': 'resume_current_activity'})
                     return ActionResult(error=blocked)
+                if name == 'click' and state.unit and snapshot.get('authenticated'):
+                    already_selected = selected_radio_id(node, snapshot)
+                    if already_selected:
+                        updated = await settled_snapshot(page, settings)
+                        state.observe(updated)
+                        if state.status != 'running':
+                            return terminal()
+                        if (updated.get('target_id') != snapshot.get('target_id') or
+                                content_key(updated) != content_key(snapshot)):
+                            return observed_result(updated, 'The answer/question state changed. The old click was discarded; inspect current selections.')
+                        if selected_radio_id(node, updated):
+                            attempts = state.recover_selected_radio(updated, already_selected)
+                            progress = radio_progress(updated)
+                            logger.info('[RECOVERY] selected radio=%s; duplicate click skipped; attempts=%s/6; unanswered_groups=%s',
+                                        already_selected, attempts, progress['unansweredGroups'])
+                            if state.status != 'running':
+                                return terminal()
+                            guidance = (f'Radio {already_selected} is already selected (live checked=true). '
+                                        'No click was dispatched; the previous selection succeeded. ' + progress['instruction'])
+                            result = observed_result(updated, guidance, memory=guidance)
+                            result.metadata = {'recovery': 'already_selected_radio', 'attempt': attempts}
+                            return result
                 # Only admitted actions enter the physical-action stall counter.
                 # Rejected navigation has the independent bounded recovery above.
                 if name not in {'advance_test', 'answer_dropdown'} and state.track_action(name, params, snapshot, label or metadata):
@@ -385,6 +467,9 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                     try:
                         updated = await tab_flow.observe(browser_session, previous_snapshot=snapshot,
                             timeout=settings.transition_timeout if tab_flow.pending else 15)
+                        if updated.get('site', {}).get('incompleteSubmission'):
+                            return await recover_incomplete_submission(
+                                browser_session, await browser_session.get_current_page(), updated)
                         state.observe(updated)
                         if state.status != "running":
                             return terminal()
@@ -450,11 +535,38 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
             return terminal()
         return observed_result(snapshot)
 
-    @tools.action(description="Advance the active Test after answering every visible question. Reads the rendered current/total count, chooses Next until the last question, then Submit. Cancels an unanswered-questions warning. Give a non-empty reason; never choose Submit from memory.")
+    @tools.action(description="Optional automatic Test navigation after entering every visible answer. Reads current/total and clicks Next or final Submit. Prefer a normal click on the visible button; if automatic discovery fails, use its fresh browser index instead of repeating this tool. Cancels unanswered-questions warnings. Give a non-empty reason.")
     async def advance_test(reason: str, browser_session: BrowserSession) -> ActionResult:
         if not reason.strip():
             return ActionResult(error='Give a non-empty reason for advancing the Test')
         return await advance_current_test(browser_session)
+
+    @tools.action(description="Listen to the actual audio/video file of the current question, including Tests without transcripts. Returns an audio-model transcription, not an answer key. Use reason and optional observed media_number (0 chooses the unique/playing player). Does not click Play, Record, Next or Submit; no microphone. Prefer the visible lesson transcript when available.")
+    async def listen_to_audio(reason: str, browser_session: BrowserSession, media_number: int = 0) -> ActionResult:
+        if not reason.strip() or media_number < 0:
+            return ActionResult(error='Give a reason and a non-negative observed media_number')
+        page = await browser_session.get_current_page()
+        snapshot = await settled_snapshot(page, settings)
+        state.observe(snapshot)
+        if state.status != 'running':
+            return terminal()
+        if not state.unit or not snapshot.get('authenticated') or snapshot.get('login') or snapshot.get('conflict'):
+            return ActionResult(error='Lock the authenticated current unit before listening')
+        current = next((row for row in snapshot.get('site', {}).get('lessons', []) if row.get('current')), {})
+        if current.get('skill', '').casefold() == 'speaking':
+            return ActionResult(error='Speaking is still excluded. This tool supplies Listening input only.')
+        try:
+            async with asyncio.timeout(115):
+                text = await listening.listen(browser_session, snapshot, media_number)
+        except (ListeningError, TimeoutError) as exc:
+            message = str(exc) if isinstance(exc, ListeningError) else 'Listening timed out; no complete audio is confirmed.'
+            return ActionResult(error=message)
+        return ActionResult(extracted_content='Audio-model transcription from the current media (recognition errors are possible):\n'
+            + text + '\nReason from this source and the visible question/choices. Select an answer separately. '
+            'In Test use Next/Submit after selection; no CHECK or transcript button is needed. '
+            'Reading the file does not mark playback complete; use the visible Play if the lesson requires it.',
+            include_extracted_content_only_once=True,
+            long_term_memory='Real audio input was transcribed for the current question. inspect_toeic restores its cached text; do not guess merely because the website has no transcript.')
 
     @tools.action(description="Open the observed See Text transcript control in Explore/Practice and read its rendered source text. Give a reason. This never opens See Answer and is not used inside Test. The source is retained for later questions in this lesson.")
     async def read_transcript(reason: str, browser_session: BrowserSession) -> ActionResult:
@@ -632,8 +744,9 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
             # bank reorders. Recheck both identity and occupancy before pressing.
             source_text = clean_text(await source.evaluate('() => this.innerText.trim()')).casefold()
             target_id = await target.evaluate('() => this.id')
-            occupied = await target.evaluate("() => !!this.querySelector('.dnditem')")
-            if source_text != requested or target_id != zone['id'] or str(occupied).casefold() == 'true':
+            occupied = await target.evaluate("""() => !!this.querySelector('.dnditem,.wordBankTile') ||
+                (this.matches('.TTpanswerDiv.droptarget') && !!this.innerText.trim())""")
+            if source_text != requested or target_id != zone.get('domId', zone['id']) or str(occupied).casefold() == 'true':
                 return failure('Source text or target contents changed before the drag. Inspect again.', current)
             await physical_drag(browser_session, page, source, target, settings.drag_mode)
             logger.info("[DRAG] operation executed (mode=%s)", settings.drag_mode)
@@ -651,10 +764,13 @@ def build_tools(settings, auth, state, llm, logger, tab_flow):
                         len(updated.get('site', {}).get('bankTiles', [])), activity.get('taskProgress'))
             if not confirmed:
                 return failure('The drag was dispatched, but no matching answer tile is confirmed inside the requested target. Inspect overlays/editing state before retrying.', updated)
+            completion_instruction = ('Fill every remaining Test target, then use Next or final Submit. No Check/Completed indicator is required in Test.'
+                                      if test_in_progress(updated) else
+                                      'Fill every remaining target, confirm placement, then use Next without Check Answer.')
             return observed_result(updated, 'Answer tile placement confirmed. Re-read the bank before the next drag. '
-                'Finish the remaining targets and confirm the current task Completed indicator before Next.',
+                + completion_instruction,
                 memory='Placed ' + source_description + ' in ' + target_description +
-                    '; target tile confirmed. Overall task completion still requires its Completed indicator.')
+                    '; target tile confirmed. ' + completion_instruction)
         except ValueError as exc:
             return failure(str(exc))
         except Exception as exc:

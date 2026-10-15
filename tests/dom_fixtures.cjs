@@ -217,6 +217,100 @@ const options = {origins: ['https://toeic.test'], unitSelector: '', completionSe
             assert.equal(nav.total, null);
             assert.ok(nav.controls.some(item => item.kind === 'submit'));
         });
+        await test('unfamiliar Submit button has an actionable selector', async () => {
+            await set(testShell('<div>5 / 5</div>').replace('<a id="learning__tasksNav_s">Submit</a>',
+                '<button onclick="window.submitted=(window.submitted||0)+1">Submit</button>'), lessonURL);
+            const controls = (await probe()).site.testNavigation.controls.filter(c => c.kind === 'submit');
+            assert.equal(controls.length, 1);
+            assert.equal(controls[0].reachable, true);
+            await page.locator(controls[0].selector).click();
+            assert.equal(await page.evaluate(() => window.submitted), 1);
+        });
+        await test('nested navigation wrapper yields only the inner button', async () => {
+            await set(testShell('<div>5 / 5</div>').replace('<a id="learning__nextItem">Next</a>',
+                '<div id="learning__nextItem"><a id="learning__nextItemLink">Submit</a></div>')
+                .replace('<a id="learning__tasksNav_s">Submit</a>', ''), lessonURL);
+            const controls = (await probe()).site.testNavigation.controls;
+            assert.equal(controls.length, 1);
+            assert.equal(controls[0].id, 'learning__nextItemLink');
+            assert.equal(controls[0].kind, 'submit');
+        });
+        await test('hidden and answer-area Submit buttons are excluded', async () => {
+            await set(testShell('<div>5 / 5</div>') + '<button style="display:none">Submit</button>', lessonURL);
+            await page.locator('#rightDiv').evaluate(el => el.insertAdjacentHTML('beforeend', '<button>Submit</button>'));
+            assert.equal((await probe()).site.testNavigation.controls.filter(c => c.kind === 'submit').length, 1);
+        });
+        await test('overlay-covered navigation is reported unreachable', async () => {
+            await set(testShell('<div>5 / 5</div>') +
+                '<div style="position:fixed;inset:0;z-index:999;background:white">Question picker</div>', lessonURL);
+            assert.ok((await probe()).site.testNavigation.controls.every(c => c.reachable === false));
+        });
+        await test('legacy cloze exposes anonymous blanks and word bank; clicks do not fill them', async () => {
+            await set(testShell('<div>3 / 4</div>'), lessonURL);
+            await page.locator('#rightDiv').evaluate(el => {el.innerHTML =
+                '<div class="TextDiv">I <span class="TTpanswerDiv droptarget">&nbsp; &nbsp;</span> if I ' +
+                '<span class="TTpanswerDiv droptarget">&nbsp; &nbsp;</span> late tonight.</div>' +
+                '<div class="wordsBankWrapper"><div id="TTpTablePlaceHolder"><div class="draggableContainer">' +
+                '<div class="draggable wordBankTile">would go</div></div><div class="draggableContainer">' +
+                '<div class="draggable wordBankTile">weren\'t working</div></div></div></div>';});
+            const state = (await probe()).site;
+            assert.deepEqual(state.dropZones.map(z => z.id), ['dropzone:1', 'dropzone:2']);
+            assert.ok(state.dropZones.every(z => !z.filled && !z.text));
+            assert.equal(state.bankTiles.length, 2);
+            await page.locator('.wordBankTile').first().click();
+            assert.equal((await probe()).site.dragActivity.filledTargets, 0);
+            // Reproduce both DOM representations produced by legacy drag UIs.
+            await page.locator('.droptarget').first().evaluate(el => {el.textContent = 'would go';});
+            await page.locator('.droptarget').last().evaluate(el => {el.append(document.querySelectorAll('.wordBankTile')[1]);});
+            const filled = (await probe()).site;
+            assert.equal(filled.dragActivity.filledTargets, 2);
+            assert.deepEqual(filled.dropZones.map(z => z.text), ['would go', "weren't working"]);
+            assert.equal(filled.bankTiles.length, 1);
+        });
+        await test('legacy placed tile belongs to its rendered blank while DOM stays under bank', async () => {
+            await set(testShell('<div>3 / 4</div>'), lessonURL);
+            await page.locator('#rightDiv').evaluate(el => {el.innerHTML =
+                '<span class="TTpanswerDiv droptarget" style="position:fixed;left:100px;top:100px;width:140px;height:24px"></span>' +
+                '<span class="TTpanswerDiv droptarget" style="position:fixed;left:300px;top:100px;width:140px;height:24px"></span>' +
+                '<div class="wordsBankWrapper"><div class="draggableContainer">' +
+                '<div class="draggable wordBankTilePlaced" style="position:fixed;left:100px;top:100px;width:90px;height:28px">would go</div>' +
+                '</div><div class="wordBankTile">can go</div></div>';});
+            const state = (await probe()).site;
+            assert.deepEqual(state.dropZones.map(z => z.text), ['would go', '']);
+            assert.equal(state.bankTiles.length, 1);
+            // A misplaced tile is not evidence that any blank is answered.
+            await page.locator('.wordBankTilePlaced').evaluate(el => {el.style.top = '300px';});
+            assert.equal((await probe()).site.dragActivity.filledTargets, 0);
+        });
+        await test('live radio selections include all question groups with per-option names', async () => {
+            await set(testShell('<div>5 / 5</div>'), lessonURL);
+            await page.locator('#rightDiv').evaluate(el => { el.innerHTML = [1,2,3,4].map(q =>
+                [1,2,3].map(a => `<input type="radio" id="question-${q}_answer-${a}" name="question-${q}_answer-${a}">`).join('')).join(''); });
+            await page.locator('#question-1_answer-2').check();
+            const inputs = (await probe()).site.inputs;
+            assert.equal(inputs.length, 12);
+            assert.deepEqual(inputs.filter(item => item.checked).map(item => item.id), ['question-1_answer-2']);
+            assert.equal(await page.locator('#question-1_answer-2').getAttribute('checked'), null);
+            await page.locator('#question-2_answer-3').check();
+            assert.equal((await probe()).site.inputs.filter(item => item.checked).length, 2);
+        });
+        await test('answer-data identities use full visible option groups without clicking or resetting answers', async () => {
+            await set(testShell('<div>1 / 3</div>'), lessonURL);
+            await page.locator('#rightDiv').evaluate(el => {el.innerHTML = [1,2].map(q =>
+                `<section><h3>${q === 1 ? 'Where is the meeting?' : 'Who attends the meeting?'}</h3>` +
+                ['Office','Restaurant','Park'].map((text, i) => `<input type="radio" id="question-${q}_answer-${i}" name="question-${q}_answer-${i}"><label for="question-${q}_answer-${i}">${text}</label>`).join('') + '</section>').join('') +
+                '<button id="SeeAnswer" onclick="window.reveals=(window.reveals||0)+1">Show Answer</button>';});
+            await page.locator('#question-1_answer-1').check();
+            const state = (await probe()).site;
+            assert.equal(state.answerChoices.length, 6);
+            assert.deepEqual(state.answerChoices.slice(0,3).map(c => c.group), ['question-1','question-1','question-1']);
+            assert.deepEqual(state.answerChoices.slice(0,3).map(c => c.text), ['Office','Restaurant','Park']);
+            assert.ok(state.answerChoices[0].context.includes('Where is the meeting?'));
+            assert.ok(!state.answerChoices[0].context.includes('Who attends'));
+            assert.equal(state.answerChoices[1].checked, true);
+            assert.equal(await page.locator('#question-1_answer-1').isChecked(), true);
+            assert.equal(await page.evaluate('window.reveals || 0'), 0);
+        });
         console.log(`${passed} DOM fixture tests passed`);
     } finally {
         await browser.close();
